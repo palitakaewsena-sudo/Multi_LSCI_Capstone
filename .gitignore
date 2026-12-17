@@ -33,6 +33,7 @@ MANIFEST
 *.swo
 
 # Virtual Environments
+.venv/
 venv/
 env/
 ENV/
@@ -44,5 +45,11 @@ New folder/
 *.log
 *.avi
 *.mp4
+*.mkv
+*.npy
 *.csv
+data/input/*
+!data/input/.gitkeep
+results/*
+!results/.gitkeep
 # Add large data files or videos here if any
