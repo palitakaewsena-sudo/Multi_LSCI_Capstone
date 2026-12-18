@@ -190,3 +190,16 @@ class LsciBatchResult:
     dataset_dir: Path
     channels: dict[int, LsciChannelResult]
     diff_maps: dict[str, np.ndarray]  # e.g. "787nm - 520nm" -> 2D diff array
+
+
+def max_safe_exposure_us(target_fps: int) -> tuple[int, int]:
+    """Return (frame_period_us, recommended_max_exposure_us) for a target frame rate.
+
+    Leaves ~16% readout/trigger margin so camera exposure never stalls Arduino triggers:
+      - 120 Hz -> period 8,333 µs, safe <= ~7,000 µs
+      - 240 Hz -> period 4,167 µs, safe <= ~3,500 µs
+    """
+    fps = max(1, int(target_fps))
+    period_us = int(round(1_000_000.0 / fps))
+    safe_us = max(100, int(round(period_us * 0.84)))
+    return period_us, safe_us

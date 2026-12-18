@@ -1,0 +1,24 @@
+# Local handoff notes & temporary scratch scripts (never push)
+HANDOFF.md
+*HANDOFF*.md
+stress_test*.py
+chaos_test*.py
+tmp_*
+
+# Local dashboard settings & runtime recording/test outputs
+config.yaml
+recordings/
+snapshots/
+snapshot_*.png
+raw_spool.bin
+raw_manifest.json
+patient_info.json
+
+# Video & data files
+*.bin
+*.mkv
+*.avi
+*.mp4
+*.npy
+*.csv
+*.log

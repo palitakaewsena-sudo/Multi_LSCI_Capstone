@@ -14,7 +14,7 @@ import pandas as pd
 from PySide6.QtCore import QThread
 
 from dashboard.core.models import CameraSettings, ChannelConfig, FramePacket
-from dashboard.core.sources.base import FrameSource
+from dashboard.core.sources.base import FrameSource, retire_worker_thread
 
 CHANNEL_RE = re.compile(r"CH(\d+)_?(\d+)?nm", re.IGNORECASE)
 
@@ -213,7 +213,10 @@ class ReplaySource(FrameSource):
             self._seek_target = max(0, int(frame_idx))
 
     def is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        try:
+            return self._worker is not None and self._worker.isRunning()
+        except RuntimeError:
+            return False
 
     def start_stream(self) -> None:
         if self.is_running():
@@ -226,16 +229,23 @@ class ReplaySource(FrameSource):
 
         self._stop_event.clear()
         self._pause_event.clear()
+        self._has_retired_worker = False
         self._worker = _ReplayWorker(self)
         self._worker.start()
 
     def stop_stream(self) -> None:
         self._stop_event.set()
         self._pause_event.clear()
-        if self._worker is not None:
-            self._worker.wait(3000)
-            self._worker = None
-        self.status_changed.emit("Stopped")
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            stopped_cleanly = retire_worker_thread(worker, wait_ms=300, owner=self)
+            if not stopped_cleanly:
+                self._has_retired_worker = True
+        try:
+            self.status_changed.emit("Stopped")
+        except RuntimeError:
+            pass
 
     def apply_camera_settings(self, settings: CameraSettings) -> None:
         # In Replay Mode settings are persisted to config.yaml and ready for live hardware
@@ -337,7 +347,7 @@ class ReplaySource(FrameSource):
                         spo2=spo2,
                         source_name=f"replay:{self._dataset_dir.name}",
                     )
-                    self.frame_ready.emit(pkt)
+                    self._dispatch_frame(pkt)
                     global_frame_id += 1
 
                 if any_eof:

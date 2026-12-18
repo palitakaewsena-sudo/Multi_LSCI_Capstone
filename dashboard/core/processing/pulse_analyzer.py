@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -11,12 +12,15 @@ import cv2
 import matplotlib
 import numpy as np
 import pandas as pd
-from scipy.ndimage import uniform_filter
 from scipy.signal import butter, detrend, filtfilt, find_peaks, savgol_filter
 from scipy.stats import pearsonr
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# Ensure Thai dataset/patient names render cleanly in exported PNG titles without missing-glyph warnings
+plt.rcParams["font.sans-serif"] = ["Leelawadee UI", "Tahoma", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
 
 from dashboard.core.sources.replay_source import _synthetic_cppg_sample, load_dark_std_map
 
@@ -121,6 +125,7 @@ def extract_video_timeseries(
     spatial_window: int = 7,
     max_frames: int = 900,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Extract raw 1D SPG or iPPG time series from video frames."""
     cap = cv2.VideoCapture(str(video_path))
@@ -134,8 +139,11 @@ def extract_video_timeseries(
 
     vals: list[float] = []
     idx = 0
+    ksize = (int(spatial_window), int(spatial_window))
     try:
         while idx < max_frames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Pulse analysis cancelled by user.")
             ret, frame = cap.read()
             if not ret:
                 break
@@ -155,8 +163,20 @@ def extract_video_timeseries(
             if modality.upper() == "IPPG":
                 vals.append(float(np.mean(sub)))
             else:
-                mean = uniform_filter(sub, size=spatial_window, mode="reflect")
-                sq_mean = uniform_filter(sub * sub, size=spatial_window, mode="reflect")
+                mean = cv2.boxFilter(
+                    sub,
+                    ddepth=cv2.CV_32F,
+                    ksize=ksize,
+                    normalize=True,
+                    borderType=cv2.BORDER_REFLECT_101,
+                )
+                sq_mean = cv2.boxFilter(
+                    sub * sub,
+                    ddepth=cv2.CV_32F,
+                    ksize=ksize,
+                    normalize=True,
+                    borderType=cv2.BORDER_REFLECT_101,
+                )
                 var = np.maximum(sq_mean - mean * mean, 0.0)
                 if dark_std_map is not None and y0 + rh <= dark_std_map.shape[0] and x0 + rw <= dark_std_map.shape[1]:
                     dsub = dark_std_map[y0 : y0 + rh, x0 : x0 + rw]
@@ -259,6 +279,7 @@ def run_pulse_analysis(
     baseline_order: int = 4,
     max_frames: int = 900,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> PulseAnalysisResult:
     """Run Baseline or Advanced SQI Filter Sweep analysis on a video."""
     vpath = Path(video_path)
@@ -271,6 +292,7 @@ def run_pulse_analysis(
         dark_std_map=dark_map,
         max_frames=max_frames,
         progress_cb=progress_cb,
+        cancel_event=cancel_event,
     )
 
     if progress_cb:
@@ -333,6 +355,8 @@ def run_pulse_analysis(
         fallback_best = None
         for i, order in enumerate(SWEEP_ORDERS):
             for j, sg_w in enumerate(SWEEP_SG_WINDOWS):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Pulse analysis cancelled by user.")
                 step += 1
                 if progress_cb and step % 4 == 0:
                     pct = 50 + int((step / total_count) * 40)

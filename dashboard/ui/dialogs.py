@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from dashboard.core.models import AppConfig, PatientInfo
+from dashboard.core.models import AppConfig, PatientInfo, max_safe_exposure_us
 from dashboard.core.sources.arduino_sync import list_serial_ports
 from dashboard.ui.icons import icon_size, svg_icon
 from dashboard.ui.theme import COLORS
@@ -231,13 +231,13 @@ class SystemSettingsDialog(QDialog):
 
         self.exp_hint = QLabel()
         self.exp_hint.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 11.5px;")
-        self._update_exp_hint(self.exp_spin.value())
         form.addRow("", self.exp_hint)
 
         self.gain_spin = QSpinBox()
-        self.gain_spin.setRange(0, 480)
-        self.gain_spin.setValue(cfg.camera.gain)
-        form.addRow("Camera Gain:", self.gain_spin)
+        self.gain_spin.setRange(0, 3)
+        self.gain_spin.setValue(min(max(int(cfg.camera.gain), 0), 3))
+        self.gain_spin.setToolTip("CS135MUN รองรับ Gain 0–3")
+        form.addRow("Camera Gain (0–3):", self.gain_spin)
 
         self.bin_combo = QComboBox()
         self.bin_combo.addItem("1×1 (Full Resolution)", 1)
@@ -249,7 +249,9 @@ class SystemSettingsDialog(QDialog):
         self.fps_spin.setRange(10, 240)
         self.fps_spin.setValue(cfg.acquisition.target_fps)
         self.fps_spin.setSuffix(" Hz")
+        self.fps_spin.valueChanged.connect(lambda _: self._update_exp_hint(self.exp_spin.value()))
         form.addRow("Target FPS (4 Lasers):", self.fps_spin)
+        self._update_exp_hint(self.exp_spin.value())
 
         self.dur_spin = QSpinBox()
         self.dur_spin.setRange(5, 300)
@@ -260,12 +262,12 @@ class SystemSettingsDialog(QDialog):
         # Sensor ROI (X, Y, W, H)
         roi_pos_row = QHBoxLayout()
         self.roi_x_spin = QSpinBox()
-        self.roi_x_spin.setRange(0, 1376)
-        self.roi_x_spin.setValue(cfg.camera.roi_x)
+        self.roi_x_spin.setRange(0, 1216)
+        self.roi_x_spin.setValue(min(max(int(cfg.camera.roi_x), 0), 1216))
         self.roi_x_spin.setPrefix("X: ")
         self.roi_y_spin = QSpinBox()
-        self.roi_y_spin.setRange(0, 1016)
-        self.roi_y_spin.setValue(cfg.camera.roi_y)
+        self.roi_y_spin.setRange(0, 960)
+        self.roi_y_spin.setValue(min(max(int(cfg.camera.roi_y), 0), 960))
         self.roi_y_spin.setPrefix("Y: ")
         roi_pos_row.addWidget(self.roi_x_spin)
         roi_pos_row.addWidget(self.roi_y_spin)
@@ -273,16 +275,16 @@ class SystemSettingsDialog(QDialog):
 
         roi_size_row = QHBoxLayout()
         self.roi_w_spin = QSpinBox()
-        self.roi_w_spin.setRange(64, 1440)
-        self.roi_w_spin.setValue(cfg.camera.roi_w)
+        self.roi_w_spin.setRange(64, 1280)
+        self.roi_w_spin.setValue(min(max(int(cfg.camera.roi_w), 64), 1280))
         self.roi_w_spin.setPrefix("W: ")
         self.roi_h_spin = QSpinBox()
-        self.roi_h_spin.setRange(64, 1080)
-        self.roi_h_spin.setValue(cfg.camera.roi_h)
+        self.roi_h_spin.setRange(64, 1024)
+        self.roi_h_spin.setValue(min(max(int(cfg.camera.roi_h), 64), 1024))
         self.roi_h_spin.setPrefix("H: ")
         roi_size_row.addWidget(self.roi_w_spin)
         roi_size_row.addWidget(self.roi_h_spin)
-        form.addRow("Sensor Size (W, H):", roi_size_row)
+        form.addRow("Sensor Size (W, H ≤ 1280×1024):", roi_size_row)
 
         self.trigger_combo = QComboBox()
         self.trigger_combo.addItems(["Hardware (Arduino 120 Hz)", "Software (Free Run)"])
@@ -337,8 +339,17 @@ class SystemSettingsDialog(QDialog):
 
     def _update_exp_hint(self, val: int) -> None:
         ms = val / 1000.0
-        note = "เหมาะกับ 120 Hz (≤ 7.2 ms)" if ms <= 7.2 else "เกิน 7.2 ms — อาจทำให้ FPS ต่ำกว่า 120 Hz"
+        target_fps = int(self.fps_spin.value()) if hasattr(self, "fps_spin") else int(self._cfg.acquisition.target_fps)
+        period_us, safe_us = max_safe_exposure_us(target_fps)
+        safe_ms = safe_us / 1000.0
+        if val <= safe_us:
+            note = f"เหมาะกับ {target_fps} Hz (≤ {safe_us:,} µs / {safe_ms:.2f} ms, คาบ {period_us:,} µs)"
+            col = COLORS["text_muted"]
+        else:
+            note = f"เกิน {safe_us:,} µs — อาจทำให้ FPS ต่ำกว่า {target_fps} Hz (คาบ {period_us:,} µs)"
+            col = COLORS["alarm_med"]
         self.exp_hint.setText(f"= {ms:.2f} ms — {note}")
+        self.exp_hint.setStyleSheet(f"color: {col}; font-size: 11.5px;")
 
     def _refresh_ports(self) -> None:
         self.com_combo.clear()

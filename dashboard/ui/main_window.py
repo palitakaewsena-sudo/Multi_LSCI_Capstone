@@ -28,14 +28,15 @@ from dashboard import __version__
 from dashboard.config_manager import REPO_ROOT, load_app_config
 from dashboard.core.alarms import AlarmManager, AlarmPriority
 from dashboard.core.processing.video_splitter import split_multiplexed_video
-from dashboard.core.sources.thorlabs_camera import probe_thorlabs_hardware
+from dashboard.core.sources.thorlabs_camera import HardwareDiagnostics, HardwareProbeWorker
 from dashboard.ui.dialogs import show_saved_folder_dialog
 from dashboard.ui.icons import icon_size, svg_icon, svg_pixmap
 from dashboard.ui.tab_live import LiveTab
 from dashboard.ui.tab_lsci import LsciTab
 from dashboard.ui.tab_pulse import PulseTab
-from dashboard.ui.theme import COLORS, set_theme_mode, style_pyqtgraph_plot
+from dashboard.ui.theme import COLORS, get_theme_mode, set_theme_mode, style_pyqtgraph_plot
 from dashboard.ui.widgets.alarm_banner import AlarmLogDialog
+from dashboard.ui.widgets.roi_viewport import TABULAR_FONT
 
 
 class _SplitWorker(QThread):
@@ -71,6 +72,8 @@ class MainWindow(QMainWindow):
         self.alarm_mgr = AlarmManager()
         self._split_worker: _SplitWorker | None = None
         self._split_dlg: QProgressDialog | None = None
+        self._diag_worker: HardwareProbeWorker | None = None
+        self._last_alert_key: tuple | None = None
         self.setWindowTitle(f"MS-LSCI Laboratory Console v{__version__}")
         self.resize(1366, 768)
 
@@ -106,12 +109,19 @@ class MainWindow(QMainWindow):
         sb = QStatusBar()
         self.setStatusBar(sb)
         sb.showMessage("พร้อมใช้งาน")
+        self.health_lbl = QLabel("FPS:   0.0  |  Drop: 0  |  MKV: พร้อม")
+        self.health_lbl.setStyleSheet(
+            f"background: transparent; color: {COLORS['text_muted']}; "
+            f"font-family: {TABULAR_FONT}; font-size: 11.5px; padding-right: 8px;"
+        )
+        sb.addPermanentWidget(self.health_lbl)
         self.tab_live.status_message.connect(sb.showMessage)
+        self.tab_live.health_status_updated.connect(self.health_lbl.setText)
         self.tab_lsci.status_message.connect(sb.showMessage)
         self.tab_pulse.status_message.connect(sb.showMessage)
 
         self._select_page(0)
-        self.tab_live.refresh_device_status(silent=True)
+        # LiveTab.__init__ already launches the initial non-blocking device probe
 
         # 1 Hz clock & conditional alarm pill refresh
         self._clock_timer = QTimer(self)
@@ -245,6 +255,7 @@ class MainWindow(QMainWindow):
 
     def _select_page(self, idx: int) -> None:
         self.pages.setCurrentIndex(idx)
+        self.tab_live.set_tab_active(idx == 0)
         for i, btn in enumerate(self._nav_btns):
             is_act = i == idx
             btn.setProperty("active", "true" if is_act else "false")
@@ -258,6 +269,7 @@ class MainWindow(QMainWindow):
     def switch_theme(self, mode: str) -> None:
         app = QApplication.instance()
         set_theme_mode(mode, app=app)
+        self._last_alert_key = None
         self._brand_icon.setPixmap(svg_pixmap("aperture", COLORS["action_start"], 18))
         self._brand_lbl.setStyleSheet(
             f"background: transparent; font-size: 14px; font-weight: 800; "
@@ -270,6 +282,10 @@ class MainWindow(QMainWindow):
         self.clock_lbl.setStyleSheet(
             f"background: transparent; color: {COLORS['text_muted']}; "
             f"font-family: 'Bahnschrift', 'Arial', 'Segoe UI', sans-serif; font-size: 12.5px; font-weight: 600;"
+        )
+        self.health_lbl.setStyleSheet(
+            f"background: transparent; color: {COLORS['text_muted']}; "
+            f"font-family: {TABULAR_FONT}; font-size: 11.5px; padding-right: 8px;"
         )
         self._select_page(self.pages.currentIndex())
         self.tab_live.refresh_theme()
@@ -308,8 +324,15 @@ class MainWindow(QMainWindow):
         top = self.alarm_mgr.highest_active()
         # Show alert pill ONLY for real MEDIUM/HIGH alerts
         if top is None or top.priority < AlarmPriority.MEDIUM:
-            self.alert_btn.setVisible(False)
+            if self._last_alert_key is not None or self.alert_btn.isVisible():
+                self._last_alert_key = None
+                self.alert_btn.setVisible(False)
             return
+
+        alert_key = (top.code, top.priority, top.message, get_theme_mode())
+        if alert_key == self._last_alert_key:
+            return
+        self._last_alert_key = alert_key
 
         fg = COLORS["alarm_high"] if top.priority == AlarmPriority.HIGH else COLORS["alarm_med"]
         bg = COLORS["alarm_high_bg"] if top.priority == AlarmPriority.HIGH else COLORS["alarm_med_bg"]
@@ -393,7 +416,31 @@ class MainWindow(QMainWindow):
         self._select_page(1)
 
     def _show_hardware_diagnostics(self) -> None:
-        diag = probe_thorlabs_hardware()
+        if self._diag_worker is not None:
+            try:
+                if self._diag_worker.isRunning():
+                    self.statusBar().showMessage("กำลังตรวจสอบฮาร์ดแวร์อยู่ กรุณารอสักครู่...")
+                    return
+            except RuntimeError:
+                self._diag_worker = None
+        self.statusBar().showMessage("กำลังตรวจสอบฮาร์ดแวร์ (CS135MUN / Arduino)...")
+        worker = HardwareProbeWorker(self)
+        worker.finished_probe.connect(self._on_diag_probe_finished)
+        worker.finished.connect(lambda w=worker: self._cleanup_diag_worker(w))
+        self._diag_worker = worker
+        worker.start()
+
+    def _cleanup_diag_worker(self, worker: HardwareProbeWorker) -> None:
+        if self._diag_worker is worker:
+            self._diag_worker = None
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_diag_probe_finished(self, diag: HardwareDiagnostics) -> None:
+        self._diag_worker = None
+        self.statusBar().showMessage("ตรวจสอบฮาร์ดแวร์เสร็จสิ้น")
         cams = ", ".join(diag.detected_cameras) if diag.detected_cameras else "ไม่พบกล้อง"
         ports = (
             "\n".join(f"  - {dev}: {desc}" for dev, desc in diag.serial_ports)
@@ -410,10 +457,37 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
+        if self.tab_live.has_active_transcode():
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("กำลังแปลงไฟล์วิดีโอ .mkv เบื้องหลัง")
+            box.setText(
+                "ระบบกำลังแปลงไฟล์บันทึกดิบเป็นวิดีโอ .mkv อยู่เบื้องหลัง\n"
+                "หากปิดโปรแกรมตอนนี้ ไฟล์ .mkv จะยังไม่เสร็จสมบูรณ์ (ระบบจะเก็บไฟล์ดิบ raw_spool.bin ไว้ให้)\n\n"
+                "ต้องการรอให้แปลงไฟล์เสร็จก่อนหรือไม่?"
+            )
+            wait_btn = box.addButton("รอแปลงไฟล์ต่อ (แนะนำ)", QMessageBox.AcceptRole)
+            force_btn = box.addButton("ปิดโปรแกรมทันที", QMessageBox.DestructiveRole)
+            box.setDefaultButton(wait_btn)
+            box.exec()
+            if box.clickedButton() != force_btn:
+                event.ignore()
+                return
+
         self._clock_timer.stop()
         self.tab_live.shutdown()
         self.tab_lsci.shutdown()
         self.tab_pulse.shutdown()
-        if self._split_worker is not None and self._split_worker.isRunning():
-            self._split_worker.wait(4000)
+        if self._diag_worker is not None:
+            try:
+                if self._diag_worker.isRunning():
+                    self._diag_worker.wait(3000)
+            except RuntimeError:
+                pass
+        if self._split_worker is not None:
+            try:
+                if self._split_worker.isRunning():
+                    self._split_worker.wait(4000)
+            except RuntimeError:
+                pass
         super().closeEvent(event)

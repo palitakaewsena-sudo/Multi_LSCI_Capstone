@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -39,6 +41,7 @@ from dashboard.ui.widgets.roi_viewport import _get_lut
 class _LsciWorker(QThread):
     progress = Signal(int, str)
     finished_result = Signal(object)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(self, dataset_dir: Path, cfg: AppConfig, max_frames: int, apply_fpn: bool):
@@ -47,6 +50,10 @@ class _LsciWorker(QThread):
         self.cfg = cfg
         self.max_frames = max_frames
         self.apply_fpn = apply_fpn
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
@@ -57,8 +64,33 @@ class _LsciWorker(QThread):
                 max_frames=self.max_frames,
                 apply_fpn=self.apply_fpn,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
+                cancel_event=self._cancel_event,
             )
             self.finished_result.emit(res)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _LsciExportWorker(QThread):
+    finished_export = Signal(object)  # out_dir Path
+    failed = Signal(str)
+
+    def __init__(self, batch: LsciBatchResult, output_root: Path, bfi_cmap: str):
+        super().__init__()
+        self.batch = batch
+        self.output_root = output_root
+        self.bfi_cmap = bfi_cmap
+
+    def run(self) -> None:
+        try:
+            out_dir = export_lsci_results(
+                self.batch,
+                self.output_root,
+                bfi_cmap=self.bfi_cmap,
+            )
+            self.finished_export.emit(out_dir)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -73,6 +105,7 @@ class LsciTab(QWidget):
         self.cfg = config
         self._batch: Optional[LsciBatchResult] = None
         self._worker: Optional[_LsciWorker] = None
+        self._export_worker: Optional[_LsciExportWorker] = None
         self._last_export_dir: Path = REPO_ROOT / "results" / "temporal_apu"
 
         self._build_ui()
@@ -96,7 +129,9 @@ class LsciTab(QWidget):
 
         bar.addWidget(QLabel("ชุดข้อมูล:"))
         self.dataset_combo = QComboBox()
-        self.dataset_combo.setMinimumWidth(200)
+        self.dataset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dataset_combo.setMinimumContentsLength(16)
+        self.dataset_combo.setMinimumWidth(160)
         bar.addWidget(self.dataset_combo)
 
         self.browse_btn = QPushButton()
@@ -132,6 +167,15 @@ class LsciTab(QWidget):
         self.run_btn.clicked.connect(self.run_analysis)
         bar.addWidget(self.run_btn)
 
+        self.cancel_btn = QPushButton("ยกเลิก")
+        self.cancel_btn.setProperty("accent", "danger")
+        self.cancel_btn.setIcon(svg_icon("stop", COLORS["alarm_high"], 14))
+        self.cancel_btn.setIconSize(icon_size(14))
+        self.cancel_btn.setToolTip("ยกเลิกการคำนวณ 2D LSCI")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_analysis)
+        bar.addWidget(self.cancel_btn)
+
         self.export_btn = QPushButton("ส่งออก")
         self.export_btn.setProperty("accent", "success")
         self.export_btn.setIcon(svg_icon("download", COLORS["icon_default"], 14))
@@ -160,6 +204,7 @@ class LsciTab(QWidget):
         sub_bar.addWidget(self.diff_combo)
 
         self.summary_lbl = QLabel("เลือกชุดข้อมูลแล้วกด 'คำนวณ 2D LSCI'")
+        self.summary_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.summary_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
         sub_bar.addWidget(self.summary_lbl, 1)
 
@@ -247,6 +292,7 @@ class LsciTab(QWidget):
 
     def refresh_theme(self) -> None:
         self.browse_btn.setIcon(svg_icon("folder_open", COLORS["icon_default"], 15))
+        self.cancel_btn.setIcon(svg_icon("stop", COLORS["alarm_high"], 14))
         self.export_btn.setIcon(svg_icon("download", COLORS["icon_default"], 14))
         self.maps_glw.setBackground(COLORS["bg_input"])
         self.profile_plot.setBackground(COLORS["bg_input"])
@@ -292,6 +338,8 @@ class LsciTab(QWidget):
             return
 
         self.run_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True)
+        self.cancel_btn.setEnabled(True)
         self.export_btn.setEnabled(False)
         self.progress_bar.setValue(0)
 
@@ -303,22 +351,40 @@ class LsciTab(QWidget):
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_result.connect(self._on_finished)
+        self._worker.cancelled.connect(self._on_cancelled)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def _cancel_analysis(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self.cancel_btn.setEnabled(False)
+            self.summary_lbl.setText("กำลังยกเลิกการคำนวณ...")
+            self._worker.cancel()
 
     def _on_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(pct)
         self.summary_lbl.setText(msg)
         self.status_message.emit(msg)
 
+    def _on_cancelled(self) -> None:
+        self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.export_btn.setEnabled(self._batch is not None)
+        self.progress_bar.setValue(0)
+        self.summary_lbl.setText("ยกเลิกการคำนวณ 2D LSCI แล้ว")
+        self.status_message.emit("ยกเลิกการคำนวณ 2D LSCI แล้ว")
+
     def _on_failed(self, err: str) -> None:
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.export_btn.setEnabled(self._batch is not None)
         self.summary_lbl.setText(f"Error: {err}")
         QMessageBox.warning(self, "LSCI Analysis Error", err)
 
     def _on_finished(self, batch: LsciBatchResult) -> None:
         self._batch = batch
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
         self.export_btn.setEnabled(True)
 
         self.ch_combo.blockSignals(True)
@@ -451,6 +517,9 @@ class LsciTab(QWidget):
     def _export_results(self) -> None:
         if self._batch is None:
             return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self.status_message.emit("กำลังส่งออกแผนที่ LSCI อยู่ กรุณารอสักครู่...")
+            return
         self._last_export_dir.mkdir(parents=True, exist_ok=True)
         chosen = QFileDialog.getExistingDirectory(
             self,
@@ -460,22 +529,42 @@ class LsciTab(QWidget):
         if not chosen:
             return
         self._last_export_dir = Path(chosen)
-        try:
-            out_dir = export_lsci_results(
-                self._batch,
-                self._last_export_dir,
-                bfi_cmap=self.cmap_combo.currentText(),
-            )
-            self.status_message.emit(f"ส่งออกแผนที่ LSCI แล้วที่: {out_dir}")
-            show_saved_folder_dialog(
-                self,
-                "ส่งออกข้อมูลสำเร็จ",
-                f"บันทึกแผนที่ PNG, กราฟ Profile, ตาราง lsci_summary.csv และไฟล์ .npy ไว้ที่:\n{out_dir}",
-                out_dir,
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "ส่งออกข้อมูลไม่สำเร็จ", str(exc))
+        self.export_btn.setEnabled(False)
+        self.summary_lbl.setText("กำลังส่งออกแผนที่ PNG (250 dpi) และไฟล์ .npy เบื้องหลัง...")
+        self.status_message.emit("กำลังส่งออกแผนที่ 2D LSCI (250 dpi) เบื้องหลัง...")
+
+        worker = _LsciExportWorker(
+            self._batch,
+            self._last_export_dir,
+            bfi_cmap=self.cmap_combo.currentText(),
+        )
+        worker.finished_export.connect(self._on_export_finished)
+        worker.failed.connect(self._on_export_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_export_finished(self, out_dir: Path) -> None:
+        self._export_worker = None
+        self.export_btn.setEnabled(self._batch is not None)
+        self.summary_lbl.setText(f"ส่งออกแผนที่ LSCI สำเร็จ: {out_dir.name}")
+        self.status_message.emit(f"ส่งออกแผนที่ LSCI แล้วที่: {out_dir}")
+        show_saved_folder_dialog(
+            self,
+            "ส่งออกข้อมูลสำเร็จ",
+            f"บันทึกแผนที่ PNG, กราฟ Profile, ตาราง lsci_summary.csv และไฟล์ .npy ไว้ที่:\n{out_dir}",
+            out_dir,
+        )
+
+    def _on_export_failed(self, err: str) -> None:
+        self._export_worker = None
+        self.export_btn.setEnabled(self._batch is not None)
+        self.summary_lbl.setText(f"ส่งออกข้อมูลไม่สำเร็จ: {err}")
+        QMessageBox.warning(self, "ส่งออกข้อมูลไม่สำเร็จ", err)
 
     def shutdown(self) -> None:
         if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
             self._worker.wait(4000)
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.wait(6000)

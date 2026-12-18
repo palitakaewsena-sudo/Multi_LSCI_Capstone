@@ -4,28 +4,55 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
+import pandas as pd
 
 from dashboard.config_manager import REPO_ROOT, load_app_config, save_app_config
 from dashboard.core.alarms import AlarmManager, AlarmPriority
-from dashboard.core.models import FramePacket, PatientInfo
+from dashboard.core.models import FramePacket, PatientInfo, max_safe_exposure_us
 from dashboard.core.processing.lsci_mapper import export_lsci_results, run_lsci_dataset_analysis
 from dashboard.core.processing.pulse_analyzer import run_pulse_analysis
 from dashboard.core.processing.realtime_engine import (
     RealtimeMetricsEngine,
     compute_spatial_k_map,
 )
-from dashboard.core.processing.recorder import SessionRecorder, save_snapshot
+from dashboard.core.processing.recorder import (
+    RAW_MANIFEST_FILENAME,
+    RAW_SPOOL_FILENAME,
+    SessionRecorder,
+    _FRAME_HDR,
+    check_disk_space,
+    compute_safe_queue_maxsize,
+    save_snapshot,
+    transcode_raw_session,
+)
 from dashboard.core.processing.video_splitter import split_multiplexed_video
-from dashboard.core.sources.arduino_sync import parse_arduino_packets
+from dashboard.core.sources.arduino_sync import (
+    ArduinoSyncClient,
+    SYNC_BYTE_1,
+    SYNC_BYTE_2,
+    parse_arduino_packets,
+)
+from dashboard.core.sources.base import FrameSource, active_retired_worker_count
+from dashboard.core.sources.thorlabs_camera import ThorlabsArduinoSource, detect_arduino_sync_gap
 
 
 SAMPLE_DATASET = REPO_ROOT.parent / "MS-LSCI" / "Allfile" / "video_data" / "flowat1mm_3ms"
+
+
+def _has_sample_dataset() -> bool:
+    try:
+        return SAMPLE_DATASET.is_dir()
+    except OSError:
+        return False
 
 
 class TestArduinoBinaryProtocol(unittest.TestCase):
@@ -144,7 +171,7 @@ class TestFourLaserRealtimeAndRecorder(unittest.TestCase):
 
 
 class TestRealDatasetPipelines(unittest.TestCase):
-    @unittest.skipUnless(SAMPLE_DATASET.is_dir(), "Sample lab dataset not present")
+    @unittest.skipUnless(_has_sample_dataset(), "Sample lab dataset not present")
     def test_lsci_mapper_and_pulse_sqi_on_real_video(self):
         cfg = load_app_config()
         batch = run_lsci_dataset_analysis(
@@ -250,7 +277,542 @@ class TestOffscreenGuiStartup(unittest.TestCase):
         self.assertEqual(get_theme_mode(), "isa101_light")
         win.switch_theme("he75_dark")
         self.assertEqual(get_theme_mode(), "he75_dark")
+
+        # Verify Tab 1 visibility pause on tab switch + health status bar + Cancel buttons
+        self.assertTrue(win.tab_live._is_active_tab)
+        win._select_page(1)
+        self.assertFalse(win.tab_live._is_active_tab)
+        win._select_page(0)
+        self.assertTrue(win.tab_live._is_active_tab)
+        self.assertIsNotNone(win.health_lbl)
+        self.assertFalse(win.tab_lsci.cancel_btn.isVisible())
+        self.assertFalse(win.tab_pulse.cancel_btn.isVisible())
         win.close()
+
+    def test_low_res_preview_preserves_full_res_roi_and_snapshot(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from dashboard.ui.widgets.roi_viewport import RoiViewport, downsample_preview_image
+
+        _app = QApplication.instance() or QApplication([])
+        full_img = np.full((680, 520), 120, dtype=np.uint8)
+        prev = downsample_preview_image(full_img)
+        self.assertEqual(prev.shape, (340, 260))
+        self.assertLessEqual(max(prev.shape), 360)
+
+        big_img = np.full((1080, 1440), 90, dtype=np.uint8)
+        prev_big = downsample_preview_image(big_img)
+        self.assertLessEqual(max(prev_big.shape), 360)
+
+        vp = RoiViewport()
+        vp.update_frame(0, 786, full_img)
+        vp.refresh_display()
+        # Full-resolution frame preserved for Snapshots & ROI coordinates
+        self.assertEqual(vp.get_current_image().shape, (680, 520))
+        vp.set_view_mode("BFI")
+        vp.set_recording_mode(True)
+        vp.refresh_display()
+        vp.set_recording_mode(False)
+        vp.close()
+
+
+class TestHighSpeed240FpsArchitecture(unittest.TestCase):
+    def test_mailbox_sink_raw_spool_and_ffv1_transcode(self):
+        class _DummySource(FrameSource):
+            def start_stream(self): pass
+            def stop_stream(self): pass
+            def apply_camera_settings(self, settings): pass
+            def capture_dark_frames(self, num_frames=30): pass
+
+        src = _DummySource()
+        received_sink: list[int] = []
+        received_sig: list[int] = []
+        src.frame_ready.connect(lambda p: received_sig.append(p.frame_id))
+        src.set_frame_sink(lambda p: received_sink.append(p.frame_id))
+
+        dummy_img = np.full((64, 64), 100, dtype=np.uint8)
+        src._dispatch_frame(FramePacket(1, 0.0, 0, 786, dummy_img))
+        self.assertEqual(received_sink, [1])
+        self.assertEqual(received_sig, [])
+
+        # Clearing sink restores backward-compatible frame_ready Qt signal
+        src.set_frame_sink(None)
+        src._dispatch_frame(FramePacket(2, 0.01, 0, 786, dummy_img))
+        self.assertEqual(received_sig, [2])
+
+        # Test async raw-spool + disk space check + FFV1 transcode + auto-cleanup
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_disk, free_mb, req_mb = check_disk_space(tmp, width=64, height=64, target_fps=240, duration_s=1)
+            self.assertGreater(free_mb, 0.0)
+            self.assertGreater(req_mb, 0.0)
+            self.assertTrue(ok_disk)
+
+            rec = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0, queue_maxsize=600)
+            sdir = rec.start("raw_240fps_test")
+            wls = {0: 786, 1: 520, 2: 787, 3: 1064}
+            for i in range(40):
+                ch = i % 4
+                img = np.full((64, 64), 60 + ch * 30, dtype=np.uint8)
+                rec.write_frame(FramePacket(i, i / 240.0, ch, wls[ch], img, ir=120.0, hr=72.0, spo2=98.0))
+            rec.stop()
+
+            self.assertEqual(rec.written_frames, 40)
+            self.assertEqual(rec.dropped_frames, 0)
+            self.assertEqual(rec.queue_depth, 0)
+            self.assertTrue((sdir / RAW_SPOOL_FILENAME).is_file())
+            self.assertTrue((sdir / RAW_MANIFEST_FILENAME).is_file())
+
+            # Verify pulse_data.csv timestamps parse cleanly via pd.to_datetime
+            df = pd.read_csv(sdir / "pulse_data.csv")
+            self.assertEqual(len(df), 40)
+            self.assertTrue(pd.to_datetime(df["Timestamp"], errors="coerce").notna().all())
+
+            # Transcode raw spool to 4 lossless .mkv videos and verify raw files removed
+            outputs = transcode_raw_session(sdir, delete_raw_on_success=True)
+            self.assertEqual(sorted(outputs.keys()), [0, 1, 2, 3])
+            for ch_id, vpath in outputs.items():
+                self.assertTrue(vpath.is_file())
+                cap = cv2.VideoCapture(str(vpath))
+                self.assertTrue(cap.isOpened())
+                self.assertEqual(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), 10)
+                cap.release()
+            self.assertFalse((sdir / RAW_SPOOL_FILENAME).exists())
+            self.assertFalse((sdir / RAW_MANIFEST_FILENAME).exists())
+
+    def test_240fps_exposure_limits_arduino_sync_and_threadsafe_engine(self):
+        p240, s240 = max_safe_exposure_us(240)
+        self.assertAlmostEqual(p240, 4167, delta=2)
+        self.assertAlmostEqual(s240, 3500, delta=50)
+
+        p120, s120 = max_safe_exposure_us(120)
+        self.assertAlmostEqual(p120, 8333, delta=2)
+        self.assertGreaterEqual(s120, 6800)
+
+        # Arduino sync gap & 16-bit wrap-around check
+        self.assertFalse(detect_arduino_sync_gap(0xFFFF, 0x0000, 3, 0, 4)[0])
+        self.assertTrue(detect_arduino_sync_gap(10, 12, 2, 3, 4)[0])  # skipped frame
+        self.assertTrue(detect_arduino_sync_gap(10, 11, 2, 0, 4)[0])  # wrong channel order
+        self.assertTrue(detect_arduino_sync_gap(10, 10, 2, 3, 4)[0])  # duplicate frame_id
+
+        # Thread-safe concurrent fast-path ingestion + UI reader
+        engine = RealtimeMetricsEngine(max_history=200)
+        engine.set_roi(4, 4, 32, 32)
+        errors: list[Exception] = []
+        img = np.full((64, 64), 120, dtype=np.uint8)
+
+        def _writer():
+            try:
+                for i in range(120):
+                    pkt = FramePacket(i, i / 240.0, i % 4, 786, img, ir=128.0, hr=70.0, spo2=98.0)
+                    engine.process(pkt, compute_spatial=False)
+            except Exception as exc:
+                errors.append(exc)
+
+        def _reader():
+            try:
+                for _ in range(40):
+                    engine.get_cppg_series(window_s=10.0)
+                    engine.get_all_ippg_series(window_s=10.0)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_writer)
+        t2 = threading.Thread(target=_reader)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(errors, [])
+
+    @unittest.skipUnless(_has_sample_dataset(), "Sample lab dataset not present")
+    def test_lsci_and_pulse_cancellation(self):
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(InterruptedError):
+            run_lsci_dataset_analysis(SAMPLE_DATASET, max_frames=20, cancel_event=ev)
+        with self.assertRaises(InterruptedError):
+            run_pulse_analysis(
+                SAMPLE_DATASET / "recording_CH3_1064nm.mkv",
+                modality="SPG",
+                mode="Baseline",
+                max_frames=60,
+                cancel_event=ev,
+            )
+
+    def test_disk_space_guard_no_source_leak_and_thai_path_spaces_transcode(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        from dashboard.ui.tab_live import LiveTab
+
+        _app = QApplication.instance() or QApplication([])
+        cfg = load_app_config()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            thai_dir = Path(tmp) / "ทดสอบ ข้อมูล_คนไข้ 01"
+            thai_dir.mkdir(parents=True, exist_ok=True)
+            cfg.acquisition.output_dir = str(thai_dir)
+
+            live = LiveTab(cfg)
+            live.patient = PatientInfo(subject_id="S99", full_name="ธนาวุฒิ ทดสอบ")
+            # Simulate insufficient disk space: must warn and must NOT start/leak _source
+            with mock.patch("dashboard.core.processing.recorder.shutil.disk_usage") as m_du:
+                m_du.return_value = shutil._ntuple_diskusage(
+                    1000 * 1024 * 1024, 995 * 1024 * 1024, 5 * 1024 * 1024
+                )
+                with mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.Ok) as m_warn:
+                    live._on_start_record_clicked()
+                    self.assertEqual(m_warn.call_count, 1)
+            self.assertFalse(live.recorder.active)
+            self.assertIsNone(live._source)
+
+            # Verify Thai path with spaces records & transcodes to valid .mkv cleanly
+            rec = SessionRecorder(thai_dir, codec="FFV1", fps_per_channel=60.0)
+            sdir = rec.start(patient=PatientInfo(full_name="ธนาวุฒิ ทดสอบ 01", anonymize_folder=False))
+            img = np.full((64, 64), 110, dtype=np.uint8)
+            for i in range(16):
+                ch = i % 4
+                rec.write_frame(FramePacket(i, i / 240.0, ch, [786, 520, 787, 1064][ch], img, ir=120.0))
+            rec.stop()
+            outs = transcode_raw_session(sdir, delete_raw_on_success=True)
+            self.assertEqual(sorted(outs.keys()), [0, 1, 2, 3])
+            self.assertFalse((sdir / RAW_SPOOL_FILENAME).exists())
+
+            # Verify shutdown(closing=True) while recording active flushes cleanly without spawning transcode
+            live.storage_dir = thai_dir
+            live.recorder.base_dir = thai_dir
+            live.recorder.start("shutdown_flush_test")
+            live.recorder.write_frame(FramePacket(0, 0.0, 0, 786, img))
+            live.shutdown()
+            self.assertFalse(live.recorder.active)
+            self.assertFalse(live.has_active_transcode())
+            live.close()
+
+    def test_engine_max_points_and_concurrent_transcode_isolation(self):
+        engine = RealtimeMetricsEngine(max_history=300)
+        engine.set_roi(4, 4, 24, 24)
+        img = np.full((48, 48), 100, dtype=np.uint8)
+        for i in range(240):
+            engine.process(
+                FramePacket(i, i / 240.0, i % 4, [786, 520, 787, 1064][i % 4], img, ir=120.0 + (i % 7)),
+                compute_spatial=False,
+            )
+        t_c, y_c = engine.get_cppg_series(window_s=10.0, max_points=60)
+        self.assertLessEqual(len(t_c), 120)
+        self.assertEqual(len(t_c), len(y_c))
+
+        # Concurrent raw recording of session B while session A is transcoding
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_a = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0)
+            sdir_a = rec_a.start("sess_a")
+            for i in range(40):
+                rec_a.write_frame(FramePacket(i, i / 240.0, i % 4, [786, 520, 787, 1064][i % 4], img))
+            rec_a.stop()
+
+            outs_a: dict = {}
+            tr_thread = threading.Thread(
+                target=lambda: outs_a.update(transcode_raw_session(sdir_a, delete_raw_on_success=True))
+            )
+            tr_thread.start()
+
+            rec_b = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0)
+            sdir_b = rec_b.start("sess_b")
+            for i in range(40):
+                rec_b.write_frame(FramePacket(i, i / 240.0, i % 4, [786, 520, 787, 1064][i % 4], img))
+            rec_b.stop()
+            tr_thread.join(timeout=20.0)
+
+            outs_b = transcode_raw_session(sdir_b, delete_raw_on_success=True)
+            self.assertEqual(sorted(outs_a.keys()), [0, 1, 2, 3])
+            self.assertEqual(sorted(outs_b.keys()), [0, 1, 2, 3])
+            self.assertEqual(rec_b.dropped_frames, 0)
+
+    def test_webcam_source_4ch_dispatch_and_ui_mode(self):
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        from dashboard.core.sources.webcam_source import WebcamSource
+        from dashboard.ui.main_window import MainWindow
+
+        class _FakeWebcamCap:
+            def __init__(self, _idx: int):
+                self._open = True
+                self._n = 0
+
+            def isOpened(self) -> bool:
+                return self._open
+
+            def set(self, *_args) -> bool:
+                return True
+
+            def get(self, prop: int) -> float:
+                if prop == cv2.CAP_PROP_FRAME_WIDTH:
+                    return 640.0
+                if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+                    return 480.0
+                return 30.0
+
+            def read(self):
+                self._n += 1
+                img = np.full((120, 160, 3), 100 + (self._n % 40), dtype=np.uint8)
+                _time.sleep(0.005)
+                return True, img
+
+            def release(self) -> None:
+                self._open = False
+
+        app = QApplication.instance() or QApplication([])
+        received: list[FramePacket] = []
+        src = WebcamSource(device_index=0, capture_factory=_FakeWebcamCap)
+        src.set_frame_sink(received.append)
+        src.start_stream()
+
+        deadline = _time.perf_counter() + 2.0
+        while len(received) < 12 and _time.perf_counter() < deadline:
+            app.processEvents()
+            _time.sleep(0.01)
+        src.stop_stream()
+
+        self.assertGreaterEqual(len(received), 8)
+        self.assertEqual({p.channel_id for p in received[:8]}, {0, 1, 2, 3})
+        self.assertEqual(received[0].image.ndim, 2)
+        self.assertEqual(received[0].image.shape, (120, 160))
+
+        # Verify UI mode switching & 1366x768 fit with Webcam Test option
+        win = MainWindow()
+        try:
+            self.assertEqual(win.tab_live.source_mode_combo.count(), 3)
+            win.tab_live.source_mode_combo.setCurrentIndex(2)
+            app.processEvents()
+            self.assertTrue(win.tab_live.webcam_combo.isVisibleTo(win.tab_live))
+            self.assertFalse(win.tab_live.dataset_combo.isVisibleTo(win.tab_live))
+            win.tab_live.viewport.set_stream_state("webcam")
+            self.assertEqual(win.tab_live.viewport._badge_lbl.text(), "WEBCAM TEST")
+            hint = win.minimumSizeHint()
+            self.assertLessEqual(hint.width(), 1366)
+            self.assertLessEqual(hint.height(), 768)
+        finally:
+            win.close()
+            app.processEvents()
+
+
+class TestChaosAndSurvivalHardening(unittest.TestCase):
+    """Regression tests covering Worst-Case Chaos & Survival failure modes."""
+
+    def test_arduino_handshake_fast_cancel_and_serial_disconnect(self):
+        import time as _time
+
+        class _SlowNeverReadySerial:
+            def __init__(self, _p, _b, timeout=0.08, write_timeout=0.3):
+                self.timeout = timeout
+                self.closed = False
+
+            def readline(self):
+                _time.sleep(self.timeout)
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        stop_ev = threading.Event()
+        ard = ArduinoSyncClient(port="COM99", handshake_timeout_s=5.0, serial_factory=_SlowNeverReadySerial)
+        threading.Timer(0.05, stop_ev.set).start()
+        t0 = _time.perf_counter()
+        with self.assertRaises(InterruptedError):
+            ard.connect(stop_event=stop_ev)
+        elapsed = _time.perf_counter() - t0
+        self.assertLess(elapsed, 0.30)
+
+        # Garbage bytes followed by SerialException must surface last_error cleanly without spinning
+        class _FailSerial:
+            def __init__(self, _p, _b, timeout=0.08, write_timeout=0.3):
+                self._n = 0
+
+            def readline(self):
+                return b"READY\r\n"
+
+            def reset_input_buffer(self):
+                pass
+
+            def write(self, _d):
+                pass
+
+            def flush(self):
+                pass
+
+            def read(self, _n=64):
+                self._n += 1
+                if self._n == 1:
+                    return bytes([SYNC_BYTE_1, SYNC_BYTE_2, 0x00, 0x01, 0, 128, 72, 98])
+                if self._n == 2:
+                    return bytes([0xFF, 0x11, 0x22, 0x33, 0xAA, 0x00, 0x55, 0x99])
+                raise OSError("Arduino USB unplugged")
+
+            def close(self):
+                pass
+
+        err_seen: list[str] = []
+        ard2 = ArduinoSyncClient(
+            port="COM99",
+            handshake_timeout_s=1.0,
+            on_error=err_seen.append,
+            serial_factory=_FailSerial,
+        )
+        ard2.connect()
+        ard2.start_triggering()
+        deadline = _time.perf_counter() + 1.0
+        while ard2.last_error is None and _time.perf_counter() < deadline:
+            _time.sleep(0.01)
+        self.assertIsNotNone(ard2.last_error)
+        self.assertEqual(len(err_seen), 1)
+        ard2.close()
+
+    def test_thorlabs_no_frame_timeout_and_nonblocking_hung_stop(self):
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        cfg = load_app_config()
+        cfg.camera.trigger_mode = "Software (Free Run)"
+
+        class _NullCam:
+            model = "CS135MUN-Sim"
+            bit_depth = 8
+
+            def __init__(self, sleep_s: float = 0.01):
+                self._sleep_s = sleep_s
+
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def arm(self, _n): pass
+            def disarm(self): pass
+            def issue_software_trigger(self): pass
+
+            def get_pending_frame_or_null(self):
+                _time.sleep(self._sleep_s)
+                return None
+
+        class _FakeSDK:
+            def __init__(self, cam): self._cam = cam
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def discover_available_cameras(self): return ["SIM-1"]
+            def open_camera(self, _s): return self._cam
+
+        # (a) No-frame timeout must emit error_occurred
+        errs: list[str] = []
+        src = ThorlabsArduinoSource(
+            cfg.camera,
+            cfg.arduino,
+            cfg.channels,
+            target_fps=240,
+            no_frame_timeout_s=0.25,
+            sdk_factory=lambda: _FakeSDK(_NullCam(0.01)),
+        )
+        src.error_occurred.connect(errs.append)
+        src.start_stream()
+        deadline = _time.perf_counter() + 1.5
+        while not errs and _time.perf_counter() < deadline:
+            app.processEvents()
+            _time.sleep(0.01)
+        src.stop_stream()
+        self.assertTrue(any("ไม่ส่งเฟรม" in e for e in errs))
+
+        # (b) Hung SDK (0.8s sleep) must NOT block stop_stream() beyond ~0.35s
+        src_hung = ThorlabsArduinoSource(
+            cfg.camera,
+            cfg.arduino,
+            cfg.channels,
+            target_fps=240,
+            no_frame_timeout_s=5.0,
+            stop_wait_ms=150,
+            sdk_factory=lambda: _FakeSDK(_NullCam(0.8)),
+        )
+        src_hung.start_stream()
+        _time.sleep(0.05)
+        t0 = _time.perf_counter()
+        src_hung.stop_stream()
+        stop_s = _time.perf_counter() - t0
+        self.assertLess(stop_s, 0.40)
+        # Wait for retired worker to exit cleanly
+        deadline = _time.perf_counter() + 1.5
+        while active_retired_worker_count() > 0 and _time.perf_counter() < deadline:
+            app.processEvents()
+            _time.sleep(0.02)
+        self.assertEqual(active_retired_worker_count(), 0)
+
+    def test_recorder_ram_ceiling_slow_disk_overflow_and_crash_recovery(self):
+        import time as _time
+
+        # (1) RAM ceiling sizing for 1440x1080 sensor
+        q_1440 = compute_safe_queue_maxsize(1440, 1080, max_buffer_mb=350.0, hard_cap=600)
+        self.assertLessEqual(q_1440 * 1440 * 1080, 350 * 1024 * 1024)
+        self.assertEqual(compute_safe_queue_maxsize(520, 680, max_buffer_mb=350.0, hard_cap=600), 600)
+
+        # (2) Dynamic RAM ceiling & non-blocking request_stop() under slow disk
+        orig_open = Path.open
+        gate = threading.Event()
+
+        class _SlowRaw:
+            def __init__(self, f): self._f = f
+            def write(self, d):
+                gate.wait(timeout=0.6)
+                return self._f.write(d)
+            def flush(self): return self._f.flush()
+            def close(self): return self._f.close()
+
+        def _patched_open(self_p, mode="r", *a, **kw):
+            f = orig_open(self_p, mode, *a, **kw)
+            if self_p.name == RAW_SPOOL_FILENAME and "w" in mode:
+                return _SlowRaw(f)
+            return f
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0, queue_maxsize=600, max_buffer_mb=16.0)
+            with mock.patch.object(Path, "open", _patched_open):
+                rec.start("ram_ceiling_slow", frame_shape=(1080, 1440))
+            big = np.full((1080, 1440), 90, dtype=np.uint8)
+            t_wf0 = _time.perf_counter()
+            for i in range(40):
+                rec.write_frame(FramePacket(i, i / 240.0, i % 4, 786, big))
+            wf_s = _time.perf_counter() - t_wf0
+            self.assertLess(wf_s, 0.2)
+            self.assertLessEqual(rec.queued_mb, 17.0)
+            self.assertGreater(rec.dropped_frames, 15)
+
+            t_req = _time.perf_counter()
+            rec.request_stop()
+            self.assertLess(_time.perf_counter() - t_req, 0.05)
+            gate.set()
+            self.assertTrue(rec.wait_stopped(timeout_s=5.0))
+
+        # (3) Crash recovery: truncated header, truncated payload, and corrupt huge header
+        wls = {0: 786, 1: 520, 2: 787, 3: 1064}
+        h, w = 48, 48
+        rec_bytes = _FRAME_HDR.size + h * w
+        for name, trunc_fn in [
+            ("trunc_hdr", lambda b: b[: 20 * rec_bytes + 5]),
+            ("trunc_payload", lambda b: b[: 20 * rec_bytes + _FRAME_HDR.size + 400]),
+            ("corrupt_huge", lambda b: b[: 20 * rec_bytes] + _FRAME_HDR.pack(99, 0, 786, 30000, 30000, 900_000_000)),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                rec = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0)
+                sdir = rec.start(name)
+                img = np.full((h, w), 100, dtype=np.uint8)
+                for i in range(24):
+                    ch = i % 4
+                    rec.write_frame(FramePacket(i, i / 240.0, ch, wls[ch], img))
+                rec.stop()
+                raw_p = sdir / RAW_SPOOL_FILENAME
+                raw_p.write_bytes(trunc_fn(raw_p.read_bytes()))
+                outs = transcode_raw_session(sdir, delete_raw_on_success=True)
+                self.assertEqual(sorted(outs.keys()), [0, 1, 2, 3])
+                total = 0
+                for vp in outs.values():
+                    cap = cv2.VideoCapture(str(vp))
+                    total += int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    cap.release()
+                self.assertEqual(total, 20)
 
 
 if __name__ == "__main__":

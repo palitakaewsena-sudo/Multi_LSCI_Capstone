@@ -6,13 +6,13 @@ A medical-grade PySide6 + PyQtGraph desktop workstation for the **Multi_LSCI_Cap
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\pip install -r requirements-dashboard.txt
+.\.venv\Scripts\pip install -r dashboard\requirements.txt
 ```
 
 ## Launch
 
 ```powershell
-.\.venv\Scripts\python run_dashboard.py
+.\.venv\Scripts\python dashboard\run_dashboard.py
 ```
 
 ## Features

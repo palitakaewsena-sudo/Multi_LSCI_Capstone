@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -43,6 +45,7 @@ from dashboard.ui.widgets.roi_viewport import _get_lut
 class _PulseWorker(QThread):
     progress = Signal(int, str)
     finished_result = Signal(object)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(
@@ -67,6 +70,10 @@ class _PulseWorker(QThread):
         self.bp_high = bp_high
         self.max_frames = max_frames
         self.roi = roi
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
@@ -81,8 +88,28 @@ class _PulseWorker(QThread):
                 bp_high=self.bp_high,
                 max_frames=self.max_frames,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
+                cancel_event=self._cancel_event,
             )
             self.finished_result.emit(res)
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _PulseExportWorker(QThread):
+    finished_export = Signal(object)  # out_dir Path
+    failed = Signal(str)
+
+    def __init__(self, result: PulseAnalysisResult, results_root: Path):
+        super().__init__()
+        self.result = result
+        self.results_root = results_root
+
+    def run(self) -> None:
+        try:
+            out_dir = export_pulse_results(self.result, self.results_root)
+            self.finished_export.emit(out_dir)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -97,6 +124,7 @@ class PulseTab(QWidget):
         self.cfg = config
         self._result: Optional[PulseAnalysisResult] = None
         self._worker: Optional[_PulseWorker] = None
+        self._export_worker: Optional[_PulseExportWorker] = None
         self._dark_map_lookup: dict[int, Path] = {}
         self._pulse_csv: Optional[Path] = None
         self._live_roi: Optional[tuple[int, int, int, int]] = None
@@ -123,7 +151,9 @@ class PulseTab(QWidget):
 
         bar1.addWidget(QLabel("ชุดข้อมูล:"))
         self.dataset_combo = QComboBox()
-        self.dataset_combo.setMinimumWidth(170)
+        self.dataset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dataset_combo.setMinimumContentsLength(14)
+        self.dataset_combo.setMinimumWidth(150)
         self.dataset_combo.currentIndexChanged.connect(self._on_dataset_changed)
         bar1.addWidget(self.dataset_combo)
 
@@ -138,7 +168,9 @@ class PulseTab(QWidget):
 
         bar1.addWidget(QLabel("วิดีโอ:"))
         self.video_combo = QComboBox()
-        self.video_combo.setMinimumWidth(190)
+        self.video_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.video_combo.setMinimumContentsLength(18)
+        self.video_combo.setMinimumWidth(180)
         bar1.addWidget(self.video_combo)
 
         bar1.addWidget(QLabel("สัญญาณ:"))
@@ -193,6 +225,15 @@ class PulseTab(QWidget):
         self.run_btn.clicked.connect(self.run_analysis)
         bar2.addWidget(self.run_btn)
 
+        self.cancel_btn = QPushButton("ยกเลิก")
+        self.cancel_btn.setProperty("accent", "danger")
+        self.cancel_btn.setIcon(svg_icon("stop", COLORS["alarm_high"], 14))
+        self.cancel_btn.setIconSize(icon_size(14))
+        self.cancel_btn.setToolTip("ยกเลิกการวิเคราะห์ชีพจร")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_analysis)
+        bar2.addWidget(self.cancel_btn)
+
         self.export_btn = QPushButton("ส่งออก")
         self.export_btn.setProperty("accent", "success")
         self.export_btn.setIcon(svg_icon("download", COLORS["icon_default"], 14))
@@ -209,6 +250,7 @@ class PulseTab(QWidget):
         bar2.addWidget(self.progress_bar)
 
         self.info_lbl = QLabel("พร้อมวิเคราะห์")
+        self.info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.info_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
         bar2.addWidget(self.info_lbl, 1)
         tb_lay.addLayout(bar2)
@@ -280,6 +322,7 @@ class PulseTab(QWidget):
 
     def refresh_theme(self) -> None:
         self.browse_btn.setIcon(svg_icon("folder_open", COLORS["icon_default"], 15))
+        self.cancel_btn.setIcon(svg_icon("stop", COLORS["alarm_high"], 14))
         self.export_btn.setIcon(svg_icon("download", COLORS["icon_default"], 14))
         self.wave_plot.setBackground(COLORS["bg_input"])
         self.grid_glw.setBackground(COLORS["bg_input"])
@@ -361,6 +404,8 @@ class PulseTab(QWidget):
         chosen_roi = self._live_roi if (self.use_roi_chk.isChecked() and self._live_roi is not None) else None
 
         self.run_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True)
+        self.cancel_btn.setEnabled(True)
         self.export_btn.setEnabled(False)
         self.progress_bar.setValue(0)
 
@@ -377,22 +422,40 @@ class PulseTab(QWidget):
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_result.connect(self._on_finished)
+        self._worker.cancelled.connect(self._on_cancelled)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def _cancel_analysis(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self.cancel_btn.setEnabled(False)
+            self.info_lbl.setText("กำลังยกเลิกการวิเคราะห์...")
+            self._worker.cancel()
 
     def _on_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(pct)
         self.info_lbl.setText(msg)
         self.status_message.emit(msg)
 
+    def _on_cancelled(self) -> None:
+        self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.export_btn.setEnabled(self._result is not None)
+        self.progress_bar.setValue(0)
+        self.info_lbl.setText("ยกเลิกการวิเคราะห์ชีพจรแล้ว")
+        self.status_message.emit("ยกเลิกการวิเคราะห์ชีพจรแล้ว")
+
     def _on_failed(self, err: str) -> None:
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.export_btn.setEnabled(self._result is not None)
         self.info_lbl.setText(f"Error: {err}")
         QMessageBox.warning(self, "Pulse Analysis Error", err)
 
     def _on_finished(self, res: PulseAnalysisResult) -> None:
         self._result = res
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
         self.export_btn.setEnabled(True)
 
         # Update KPI cards
@@ -506,6 +569,9 @@ class PulseTab(QWidget):
     def _export_results(self) -> None:
         if self._result is None:
             return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self.status_message.emit("กำลังส่งออกรายงาน SPG/iPPG อยู่ กรุณารอสักครู่...")
+            return
         self._last_export_dir.mkdir(parents=True, exist_ok=True)
         chosen = QFileDialog.getExistingDirectory(
             self,
@@ -515,18 +581,38 @@ class PulseTab(QWidget):
         if not chosen:
             return
         self._last_export_dir = Path(chosen)
-        try:
-            out_dir = export_pulse_results(self._result, self._last_export_dir)
-            self.status_message.emit(f"ส่งออกรายงาน SPG/iPPG แล้วที่: {out_dir}")
-            show_saved_folder_dialog(
-                self,
-                "ส่งออกรายงานสำเร็จ",
-                f"บันทึก summary.json, ไฟล์ .npy และภาพรายงาน PNG ไว้ที่:\n{out_dir}",
-                out_dir,
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "ส่งออกรายงานไม่สำเร็จ", str(exc))
+        self.export_btn.setEnabled(False)
+        self.info_lbl.setText("กำลังส่งออกรายงาน PNG (250 dpi) เบื้องหลัง...")
+        self.status_message.emit("กำลังส่งออกรายงาน SPG/iPPG (250 dpi) เบื้องหลัง...")
+
+        worker = _PulseExportWorker(self._result, self._last_export_dir)
+        worker.finished_export.connect(self._on_export_finished)
+        worker.failed.connect(self._on_export_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_export_finished(self, out_dir: Path) -> None:
+        self._export_worker = None
+        self.export_btn.setEnabled(self._result is not None)
+        self.info_lbl.setText(f"ส่งออกรายงานสำเร็จ: {out_dir.name}")
+        self.status_message.emit(f"ส่งออกรายงาน SPG/iPPG แล้วที่: {out_dir}")
+        show_saved_folder_dialog(
+            self,
+            "ส่งออกรายงานสำเร็จ",
+            f"บันทึก summary.json, ไฟล์ .npy และภาพรายงาน PNG ไว้ที่:\n{out_dir}",
+            out_dir,
+        )
+
+    def _on_export_failed(self, err: str) -> None:
+        self._export_worker = None
+        self.export_btn.setEnabled(self._result is not None)
+        self.info_lbl.setText(f"ส่งออกรายงานไม่สำเร็จ: {err}")
+        QMessageBox.warning(self, "ส่งออกรายงานไม่สำเร็จ", err)
 
     def shutdown(self) -> None:
         if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
             self._worker.wait(4000)
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.wait(6000)

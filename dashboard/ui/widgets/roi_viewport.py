@@ -1,7 +1,8 @@
-"""Clean optical viewport with draggable RectROI, IEC 60825-1 Laser/Replay badge & live exposure readout."""
+"""Clean optical viewport with draggable RectROI, Low-Res Preview, IEC 60825-1 badge & exposure readout."""
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -24,6 +25,7 @@ from dashboard.ui.icons import icon_size, svg_icon, svg_pixmap
 from dashboard.ui.theme import COLORS
 
 TABULAR_FONT = "'Bahnschrift', 'Arial', 'Segoe UI', sans-serif"
+PREVIEW_MAX_LONG_SIDE = 360
 
 
 def _get_lut(cmap_name: str) -> Optional[np.ndarray]:
@@ -40,8 +42,25 @@ def _get_lut(cmap_name: str) -> Optional[np.ndarray]:
             return None
 
 
+def downsample_preview_image(img: np.ndarray, max_long_side: int = PREVIEW_MAX_LONG_SIDE) -> np.ndarray:
+    """Downsample a 2D/3D camera frame for lightweight UI display without copying unnecessarily.
+
+    Halves standard sensor frames (`img[::2, ::2]`) and ensures the displayed long side
+    stays <= ~360 px while leaving small frames (<= 200 px) untouched.
+    """
+    h, w = img.shape[:2]
+    long_side = max(h, w)
+    if long_side > max_long_side:
+        step = max(2, int(math.ceil(long_side / float(max_long_side))))
+    elif long_side > 200:
+        step = 2
+    else:
+        step = 1
+    return img[::step, ::step] if step > 1 else img
+
+
 class RoiViewport(QWidget):
-    """Clinical optical camera viewport with REPLAY/LASER mode badge, live Mean/Max/Clip & RectROI."""
+    """Clinical optical camera viewport with Low-Res Preview, REPLAY/LASER badge & full-res RectROI."""
 
     roi_changed = Signal(int, int, int, int)
     active_channel_changed = Signal(int)
@@ -50,10 +69,22 @@ class RoiViewport(QWidget):
         super().__init__(parent)
         self._mode = "Single"
         self._selected_channel: int = 0
-        self._auto_levels = True
         self._latest_frames: dict[int, tuple[int, np.ndarray]] = {}
         self._roi_initialized = False
         self._stream_state: str = "standby"  # "standby" | "replay" | "live_laser"
+        self._recording_mode: bool = False
+
+        # Dirty-state caches to avoid redundant setStyleSheet / svg_pixmap / setTitle / autoLevels / setRect
+        self._last_badge_key: Optional[tuple] = None
+        self._last_exp_color: Optional[str] = None
+        self._last_exp_text: str = ""
+        self._quad_titles: dict[int, str] = {}
+        self._quad_levels: dict[int, tuple[float, float]] = {}
+        self._single_levels: dict[int, tuple[float, float]] = {}
+        self._single_rect_key: Optional[tuple[int, int, int, int]] = None
+        self._quad_rect_keys: dict[int, tuple[int, int, int, int]] = {}
+        self._dirty_display: bool = False
+        self._display_tick_count: int = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -179,7 +210,8 @@ class RoiViewport(QWidget):
         self._quad_plots: dict[int, pg.PlotItem] = {}
         self._quad_imgs: dict[int, pg.ImageItem] = {}
         for row, col, ch_id in ((0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3)):
-            p = self.quad_glw.addPlot(row=row, col=col, title=f"CH{ch_id}")
+            title = f"CH{ch_id}"
+            p = self.quad_glw.addPlot(row=row, col=col, title=title)
             p.setAspectLocked(True)
             p.invertY(True)
             p.hideAxis("bottom")
@@ -188,18 +220,35 @@ class RoiViewport(QWidget):
             p.addItem(img_item)
             self._quad_plots[ch_id] = p
             self._quad_imgs[ch_id] = img_item
+            self._quad_titles[ch_id] = title
         self.stack.addWidget(self.quad_glw)
 
         self.set_stream_state("standby")
         self.refresh_theme()
 
-    def set_stream_state(self, state: str) -> None:
-        """Update IEC 62366-1 / IEC 60825-1 mode badge ('standby' | 'replay' | 'live_laser')."""
+    def set_recording_mode(self, recording: bool) -> None:
+        """Toggle recording display optimization (pauses live full-frame BFI calculation)."""
+        rec = bool(recording)
+        if self._recording_mode == rec:
+            return
+        self._recording_mode = rec
+        # Restore/switch LUT when entering or leaving recording while in BFI mode
+        if self._mode == "BFI":
+            lut = None if rec else _get_lut("inferno")
+            self.single_img.setLookupTable(lut)
+        self._dirty_display = True
+
+    def set_stream_state(self, state: str, force: bool = False) -> None:
+        """Update IEC 62366-1 / IEC 60825-1 mode badge ('standby' | 'replay' | 'live_laser' | 'webcam')."""
         self._stream_state = state
         if state == "live_laser":
             fg, bg, bd = COLORS["alarm_high"], COLORS["alarm_high_bg"], COLORS["alarm_high"]
             ico, txt = "laser_beam", "LASER ACTIVE · 4-CH NIR"
             tip = "กำลังยิง Trigger กล้องและเลเซอร์จริง (520 / 786 / 787 / 1064 nm)"
+        elif state == "webcam":
+            fg, bg, bd = COLORS["alarm_med"], COLORS["alarm_med_bg"], COLORS["alarm_med"]
+            ico, txt = "camera", "WEBCAM TEST"
+            tip = "กำลังใช้กล้องเว็บแคมทดสอบ (สำหรับลองลาก ROI และทดสอบระบบ ไม่ใช่เลเซอร์จริง)"
         elif state == "replay":
             fg, bg, bd = COLORS["alarm_low"], COLORS["alarm_low_bg"], COLORS["alarm_low"]
             ico, txt = "replay_badge", "REPLAY MODE"
@@ -208,6 +257,11 @@ class RoiViewport(QWidget):
             fg, bg, bd = COLORS["text_muted"], COLORS["bg_card"], COLORS["border"]
             ico, txt = "circle_idle", "STANDBY"
             tip = "กล้องยังไม่เริ่มสตรีม"
+
+        key = (state, fg, bg, bd)
+        if not force and key == self._last_badge_key:
+            return
+        self._last_badge_key = key
 
         self._badge_ico.setPixmap(svg_pixmap(ico, fg, 13))
         self._badge_lbl.setText(txt)
@@ -226,10 +280,16 @@ class RoiViewport(QWidget):
             col = COLORS["alarm_med"]
         else:
             col = COLORS["text_muted"]
-        self.exposure_lbl.setText(f"Mean {mean_val:5.1f} · Max {max_val:3.0f} · Clip {clip_pct:4.1f}%")
-        self.exposure_lbl.setStyleSheet(
-            f"background: transparent; color: {col}; font-family: {TABULAR_FONT}; font-size: 12px; font-weight: 600; padding-left: 4px;"
-        )
+
+        txt = f"Mean {mean_val:5.1f} · Max {max_val:3.0f} · Clip {clip_pct:4.1f}%"
+        if txt != self._last_exp_text:
+            self._last_exp_text = txt
+            self.exposure_lbl.setText(txt)
+        if col != self._last_exp_color:
+            self._last_exp_color = col
+            self.exposure_lbl.setStyleSheet(
+                f"background: transparent; color: {col}; font-family: {TABULAR_FONT}; font-size: 12px; font-weight: 600; padding-left: 4px;"
+            )
 
     def _refresh_icons(self) -> None:
         self._cam_ico.setPixmap(svg_pixmap("camera", COLORS["icon_default"], 15))
@@ -248,10 +308,14 @@ class RoiViewport(QWidget):
         else:
             self.stack.setCurrentIndex(0)
             self.ch_combo.setVisible(True)
-            lut = _get_lut("inferno") if mode_key == "BFI" else None
+            if mode_key == "BFI" and not self._recording_mode:
+                lut = _get_lut("inferno")
+            else:
+                lut = None
             self.single_img.setLookupTable(lut)
         self._refresh_icons()
-        self.refresh_display()
+        self._dirty_display = True
+        self.refresh_display(force=True)
 
     def set_available_channels(self, ch_list: list[tuple[int, int]]) -> None:
         if not ch_list:
@@ -261,10 +325,15 @@ class RoiViewport(QWidget):
         for ch_id, wl in ch_list:
             self.ch_combo.addItem(f"CH{ch_id} · {wl} nm", ch_id)
             if ch_id in self._quad_plots:
-                self._quad_plots[ch_id].setTitle(f"CH{ch_id} · {wl} nm", color="#CBD5E1")
+                title = f"CH{ch_id} · {wl} nm"
+                if self._quad_titles.get(ch_id) != title:
+                    self._quad_plots[ch_id].setTitle(title, color="#CBD5E1")
+                    self._quad_titles[ch_id] = title
         self.ch_combo.setCurrentIndex(0)
         self._selected_channel = ch_list[0][0]
         self.ch_combo.blockSignals(False)
+        self._quad_levels.clear()
+        self._single_levels.clear()
         self.active_channel_changed.emit(self._selected_channel)
 
     def _on_channel_changed(self) -> None:
@@ -272,7 +341,8 @@ class RoiViewport(QWidget):
         if ch is not None:
             self._selected_channel = int(ch)
             self.active_channel_changed.emit(self._selected_channel)
-            self.refresh_display()
+            self._dirty_display = True
+            self.refresh_display(force=True)
 
     def _emit_roi(self) -> None:
         pos = self.roi_item.pos()
@@ -292,7 +362,15 @@ class RoiViewport(QWidget):
             self.roi_item.setSize([rw, rh])
             self._emit_roi()
 
+    def reset_roi_for_new_source(self) -> None:
+        """Clear cached frames so RectROI re-centers automatically when switching source resolution."""
+        self._latest_frames.clear()
+        self._quad_levels.clear()
+        self._single_levels.clear()
+        self._roi_initialized = False
+
     def get_current_image(self) -> Optional[np.ndarray]:
+        """Return full-resolution image of the currently selected channel (for Snapshots)."""
         if self._selected_channel in self._latest_frames:
             return self._latest_frames[self._selected_channel][1]
         if self._latest_frames:
@@ -300,7 +378,9 @@ class RoiViewport(QWidget):
         return None
 
     def update_frame(self, channel_id: int, wavelength_nm: int, image: np.ndarray) -> None:
+        """Store latest full-resolution frame for a channel and initialize full-res RectROI once."""
         self._latest_frames[channel_id] = (wavelength_nm, image)
+        self._dirty_display = True
         if not self._roi_initialized:
             h, w = image.shape[:2]
             rx, ry = int(w * 0.3), int(h * 0.3)
@@ -316,24 +396,52 @@ class RoiViewport(QWidget):
         self.title_lbl.setStyleSheet(
             f"background: transparent; font-weight: 700; color: {COLORS['text_primary']};"
         )
+        self._last_exp_color = None
         self.exposure_lbl.setStyleSheet(
             f"background: transparent; color: {COLORS['text_muted']}; font-family: {TABULAR_FONT}; font-size: 12px; padding-left: 4px;"
         )
         self.roi_info_lbl.setStyleSheet(
             f"background: transparent; color: {COLORS['text_muted']}; font-family: {TABULAR_FONT}; font-size: 11.5px; padding-left: 4px;"
         )
-        self.set_stream_state(self._stream_state)
+        self.set_stream_state(self._stream_state, force=True)
         self._refresh_icons()
-        self.refresh_display()
+        self.refresh_display(force=True)
 
-    def refresh_display(self) -> None:
-        if not self._latest_frames:
+    @staticmethod
+    def _estimate_levels(preview: np.ndarray) -> tuple[float, float]:
+        lo = float(np.min(preview))
+        hi = float(np.max(preview))
+        if hi - lo < 8.0:
+            hi = min(255.0, lo + 32.0)
+        return lo, hi
+
+    def refresh_display(self, force: bool = False) -> None:
+        if not self._latest_frames or (not force and not self._dirty_display):
             return
+        self._dirty_display = False
+
+        self._display_tick_count += 1
+        recalc_levels = (self._display_tick_count % 12 == 1)
+
         if self._mode == "Quad":
             for ch_id, (wl, img) in self._latest_frames.items():
-                if ch_id in self._quad_imgs:
-                    self._quad_plots[ch_id].setTitle(f"CH{ch_id} · {wl} nm", color="#CBD5E1")
-                    self._quad_imgs[ch_id].setImage(img, autoLevels=self._auto_levels)
+                if ch_id not in self._quad_imgs:
+                    continue
+                title = f"CH{ch_id} · {wl} nm"
+                if self._quad_titles.get(ch_id) != title:
+                    self._quad_plots[ch_id].setTitle(title, color="#CBD5E1")
+                    self._quad_titles[ch_id] = title
+
+                preview = downsample_preview_image(img, max_long_side=240)
+                if recalc_levels or ch_id not in self._quad_levels:
+                    self._quad_levels[ch_id] = self._estimate_levels(preview)
+                levels = self._quad_levels[ch_id]
+                item = self._quad_imgs[ch_id]
+                item.setImage(preview, autoLevels=False, levels=levels)
+                rkey = (preview.shape[0], preview.shape[1], img.shape[0], img.shape[1])
+                if self._quad_rect_keys.get(ch_id) != rkey:
+                    item.setRect(0, 0, img.shape[1], img.shape[0])
+                    self._quad_rect_keys[ch_id] = rkey
             return
 
         entry = self._latest_frames.get(self._selected_channel)
@@ -341,13 +449,24 @@ class RoiViewport(QWidget):
             ch_fallback, entry = next(iter(self._latest_frames.items()))
             self._selected_channel = ch_fallback
         wl, img = entry
+        full_h, full_w = img.shape[:2]
+        preview = downsample_preview_image(img, max_long_side=PREVIEW_MAX_LONG_SIDE)
 
-        if self._mode == "BFI":
-            step = 2 if max(img.shape[:2]) > 400 else 1
-            _, bfi = compute_spatial_k_map(img[::step, ::step], window_size=7)
-            vmax = float(np.nanpercentile(bfi, 95)) or 1.0
+        if self._mode == "BFI" and not self._recording_mode:
+            _, bfi = compute_spatial_k_map(preview, window_size=7)
+            vmax = float(np.nanpercentile(bfi, 95))
+            vmax = vmax if np.isfinite(vmax) and vmax > 0.0 else 1.0
             self.single_img.setImage(bfi, autoLevels=False, levels=(0.0, vmax))
-            self.single_img.setRect(0, 0, img.shape[1], img.shape[0])
+            rkey = (bfi.shape[0], bfi.shape[1], full_h, full_w)
+            if self._single_rect_key != rkey:
+                self.single_img.setRect(0, 0, full_w, full_h)
+                self._single_rect_key = rkey
         else:
-            self.single_img.setImage(img, autoLevels=self._auto_levels)
-            self.single_img.setRect(0, 0, img.shape[1], img.shape[0])
+            if recalc_levels or self._selected_channel not in self._single_levels:
+                self._single_levels[self._selected_channel] = self._estimate_levels(preview)
+            levels = self._single_levels[self._selected_channel]
+            self.single_img.setImage(preview, autoLevels=False, levels=levels)
+            rkey = (preview.shape[0], preview.shape[1], full_h, full_w)
+            if self._single_rect_key != rkey:
+                self.single_img.setRect(0, 0, full_w, full_h)
+                self._single_rect_key = rkey

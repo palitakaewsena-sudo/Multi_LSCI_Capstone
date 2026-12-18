@@ -1,4 +1,4 @@
-"""Direct Thorlabs CS135MUN + Arduino Uno 120 Hz live hardware FrameSource."""
+"""Direct Thorlabs CS135MUN + Arduino Uno 120–240 Hz live hardware FrameSource."""
 
 from __future__ import annotations
 
@@ -7,20 +7,25 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
-from PySide6.QtCore import QThread
+from PySide6.QtCore import QThread, Signal
 
 from dashboard.config_manager import REPO_ROOT
 from dashboard.core.models import ArduinoSettings, CameraSettings, ChannelConfig, FramePacket
 from dashboard.core.sources.arduino_sync import ArduinoSyncClient, list_serial_ports
-from dashboard.core.sources.base import FrameSource
+from dashboard.core.sources.base import FrameSource, retire_worker_thread
 
 SDK_PKG_DIR = REPO_ROOT / "Camera_SDK" / "camera_sdk"
 SDK_DLL_DIR = REPO_ROOT / "Camera_SDK" / "dll"
 _DLL_HANDLES: list = []
+
+# TLCameraSDK is a process-wide singleton: only one capture session may own it at a time.
+# A stopped session whose native calls (discover/open/dispose take 2-5 s) are still unwinding in a
+# retired worker holds this lock, so the next start waits for it instead of failing with
+# "TLCameraSDK is already in use".
+_SDK_SESSION_LOCK = threading.Lock()
 
 
 @dataclass
@@ -32,6 +37,35 @@ class HardwareDiagnostics:
     detected_cameras: list[str]
     serial_ports: list[tuple[str, str]]
     error: Optional[str] = None
+
+
+def detect_arduino_sync_gap(
+    prev_fid16: Optional[int],
+    curr_fid16: int,
+    prev_ch: Optional[int],
+    curr_ch: int,
+    num_channels: int = 4,
+) -> tuple[bool, str]:
+    """Detect dropped Arduino trigger packets or out-of-order channel cycling.
+
+    Returns (is_mismatch, reason_message).
+    """
+    if prev_fid16 is None or prev_ch is None:
+        return False, ""
+
+    delta = (int(curr_fid16) - int(prev_fid16)) & 0xFFFF
+    expected_ch = (int(prev_ch) + 1) % max(1, int(num_channels))
+
+    if delta != 1:
+        missed = max(1, delta - 1) if delta > 1 else 0
+        if delta == 0:
+            return True, f"Arduino ซ้ำเฟรม (frame_id={curr_fid16}) — ตรวจสอบการซิงก์ Trigger"
+        return True, f"เฟรมหลุดซิงก์ Arduino ข้าม {missed} เฟรม (ID {prev_fid16} -> {curr_fid16})"
+
+    if num_channels > 1 and int(curr_ch) != expected_ch:
+        return True, f"ลำดับช่องเลเซอร์หลุดซิงก์ (คาด CH{expected_ch} แต่ได้ CH{curr_ch})"
+
+    return False, ""
 
 
 def register_thorlabs_sdk() -> tuple[bool, str]:
@@ -97,6 +131,19 @@ def probe_thorlabs_hardware() -> HardwareDiagnostics:
         )
 
 
+class HardwareProbeWorker(QThread):
+    """Non-blocking background worker running probe_thorlabs_hardware()."""
+
+    finished_probe = Signal(object)  # HardwareDiagnostics
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    def run(self) -> None:
+        diag = probe_thorlabs_hardware()
+        self.finished_probe.emit(diag)
+
+
 class _HardwareWorker(QThread):
     def __init__(self, owner: "ThorlabsArduinoSource"):
         super().__init__(owner)
@@ -107,30 +154,48 @@ class _HardwareWorker(QThread):
 
 
 class ThorlabsArduinoSource(FrameSource):
-    """Direct CS135MUN camera acquisition synchronized with Arduino Uno 120 Hz trigger."""
+    """Direct CS135MUN camera acquisition synchronized with Arduino Uno 120–240 Hz trigger."""
+
+    sync_warning = Signal(bool, str)  # (is_mismatch, message)
+    link_warning = Signal(bool, str)  # (is_degraded, message) USB link below SuperSpeed
 
     def __init__(
         self,
         camera_settings: CameraSettings,
         arduino_settings: ArduinoSettings,
         channels: list[ChannelConfig],
+        target_fps: int = 120,
+        no_frame_timeout_s: float = 4.5,
+        stop_wait_ms: int = 250,
+        sdk_factory: Optional[Callable[[], object]] = None,
+        arduino_factory: Optional[Callable[..., ArduinoSyncClient]] = None,
         parent=None,
     ):
         super().__init__(parent)
         self._cam_cfg = camera_settings
         self._ard_cfg = arduino_settings
         self._channels = channels
+        self._target_fps = max(1, int(target_fps))
+        self._no_frame_timeout_s = max(0.2, float(no_frame_timeout_s))
+        self._stop_wait_ms = max(50, int(stop_wait_ms))
+        self._sdk_factory = sdk_factory
+        self._arduino_factory = arduino_factory
         self._wl_map = {ch.channel_id: ch.wavelength_nm for ch in channels}
 
         self._stop_event = threading.Event()
         self._worker: Optional[_HardwareWorker] = None
+        self._active_arduino: Optional[ArduinoSyncClient] = None
         self._dark_capture_remaining: int = 0
         self._dark_buffers: dict[int, list[np.ndarray]] = {}
         self._pending_settings: Optional[CameraSettings] = None
         self._lock = threading.Lock()
+        self.sync_mismatch_count: int = 0
 
     def is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        try:
+            return self._worker is not None and self._worker.isRunning()
+        except RuntimeError:
+            return False
 
     def apply_camera_settings(self, settings: CameraSettings) -> None:
         with self._lock:
@@ -154,31 +219,55 @@ class ThorlabsArduinoSource(FrameSource):
         if self.is_running():
             return
         self._stop_event.clear()
+        self._has_retired_worker = False
+        self.sync_mismatch_count = 0
         self._worker = _HardwareWorker(self)
         self._worker.start()
 
     def stop_stream(self) -> None:
         self._stop_event.set()
-        if self._worker is not None:
-            self._worker.wait(4000)
-            self._worker = None
-        self.status_changed.emit("Hardware Disconnected")
+        with self._lock:
+            ard = self._active_arduino
+        if ard is not None:
+            try:
+                ard.cancel()
+            except Exception:
+                pass
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            stopped_cleanly = retire_worker_thread(worker, wait_ms=self._stop_wait_ms, owner=self)
+            if not stopped_cleanly:
+                self._has_retired_worker = True
+        try:
+            self.status_changed.emit("Hardware Disconnected")
+        except RuntimeError:
+            pass
 
     def _configure_camera_instance(self, camera, cfg: CameraSettings, use_hw_trigger: bool) -> None:
-        from thorlabs_tsi_sdk.tl_camera_enums import OPERATION_MODE, TRIGGER_POLARITY
+        try:
+            from thorlabs_tsi_sdk.tl_camera_enums import OPERATION_MODE, TRIGGER_POLARITY
+        except Exception:
+            OPERATION_MODE = None
+            TRIGGER_POLARITY = None
 
         camera.exposure_time_us = int(cfg.exposure_time_us)
-        if camera.gain_range.max > 0:
+        if getattr(getattr(camera, "gain_range", None), "max", 0) > 0:
             g = int(np.clip(cfg.gain, camera.gain_range.min, camera.gain_range.max))
+            if g != int(cfg.gain):
+                self.status_changed.emit(
+                    f"Gain {cfg.gain} อยู่นอกช่วงของกล้อง ({camera.gain_range.min}-{camera.gain_range.max}) — ปรับเป็น {g}"
+                )
             camera.gain = g
         camera.image_poll_timeout_ms = int(cfg.image_poll_timeout_ms)
         camera.frames_per_trigger_zero_for_unlimited = 1 if use_hw_trigger else 0
 
-        if use_hw_trigger:
-            camera.operation_mode = OPERATION_MODE.HARDWARE_TRIGGERED
-            camera.trigger_polarity = TRIGGER_POLARITY.ACTIVE_LOW
-        else:
-            camera.operation_mode = OPERATION_MODE.SOFTWARE_TRIGGERED
+        if OPERATION_MODE is not None and TRIGGER_POLARITY is not None:
+            if use_hw_trigger:
+                camera.operation_mode = OPERATION_MODE.HARDWARE_TRIGGERED
+                camera.trigger_polarity = TRIGGER_POLARITY.ACTIVE_LOW
+            else:
+                camera.operation_mode = OPERATION_MODE.SOFTWARE_TRIGGERED
 
         # Apply Binning and ROI within sensor bounds
         try:
@@ -200,23 +289,52 @@ class ThorlabsArduinoSource(FrameSource):
             pass
 
     def _capture_loop(self) -> None:
-        ok, msg = register_thorlabs_sdk()
-        if not ok:
-            self.error_occurred.emit(msg)
-            return
+        if self._sdk_factory is None:
+            ok, msg = register_thorlabs_sdk()
+            if not ok:
+                if not self._stop_event.is_set():
+                    self.error_occurred.emit(msg)
+                return
 
-        try:
-            from thorlabs_tsi_sdk.tl_camera import TLCameraSDK
-        except Exception as exc:
-            self.error_occurred.emit(f"Failed to load Thorlabs SDK: {exc}")
-            return
+            try:
+                from thorlabs_tsi_sdk.tl_camera import TLCameraSDK
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self.error_occurred.emit(f"Failed to load Thorlabs SDK: {exc}")
+                return
+            sdk_ctor = TLCameraSDK
+        else:
+            sdk_ctor = self._sdk_factory
 
         arduino: Optional[ArduinoSyncClient] = None
         use_hw_trigger = "Hardware" in self._cam_cfg.trigger_mode
 
+        # Wait (cancellably) for any previous session still releasing the SDK
+        wait_t0 = time.perf_counter()
+        announced = False
+        while not _SDK_SESSION_LOCK.acquire(timeout=0.1):
+            if self._stop_event.is_set():
+                return
+            if not announced and (time.perf_counter() - wait_t0) > 0.3:
+                announced = True
+                self.status_changed.emit("รอกล้องปล่อยการเชื่อมต่อรอบก่อนหน้า...")
+            if (time.perf_counter() - wait_t0) > 30.0:
+                self.error_occurred.emit("กล้อง Thorlabs ยังถูกล็อกจากรอบก่อนหน้า (รอเกิน 30 วินาที)")
+                return
         try:
-            with TLCameraSDK() as sdk:
+            self._capture_session(sdk_ctor, arduino, use_hw_trigger)
+        finally:
+            _SDK_SESSION_LOCK.release()
+
+    def _capture_session(self, sdk_ctor, arduino: Optional[ArduinoSyncClient], use_hw_trigger: bool) -> None:
+        self.status_changed.emit("กำลังเชื่อมต่อกล้อง Thorlabs (ใช้เวลา ~5 วินาที)...")
+        try:
+            with sdk_ctor() as sdk:
+                if self._stop_event.is_set():
+                    return
                 cams = sdk.discover_available_cameras()
+                if self._stop_event.is_set():
+                    return
                 if not cams:
                     self.error_occurred.emit(
                         "No Thorlabs camera detected. Close ThorImageCAM and check USB 3.0 cable."
@@ -228,27 +346,56 @@ class ThorlabsArduinoSource(FrameSource):
                     serial_no = cams[0]
 
                 with sdk.open_camera(serial_no) as camera:
+                    if self._stop_event.is_set():
+                        return
+                    try:
+                        usb_type = int(getattr(camera, "usb_port_type", 2))
+                    except Exception:
+                        usb_type = 2
+                    if usb_type < 2:
+                        self.link_warning.emit(
+                            True,
+                            "กล้องเชื่อมต่อแบบ USB 2.0 (ไม่ใช่ USB 3.0) — ความเร็วจะตกเหลือ ~100 fps; "
+                            "ถอดแล้วเสียบใหม่ในพอร์ต USB 3.0 (สีน้ำเงิน) และตรวจสายอย่างใช้ Hub",
+                        )
+                    else:
+                        self.link_warning.emit(False, "")
                     if use_hw_trigger:
                         try:
-                            arduino = ArduinoSyncClient(
+                            ard_ctor = self._arduino_factory or ArduinoSyncClient
+                            arduino = ard_ctor(
                                 port=self._ard_cfg.port,
                                 baud_rate=self._ard_cfg.baud_rate,
                                 handshake_timeout_s=self._ard_cfg.handshake_timeout_s,
                             )
-                            connected_port = arduino.connect()
+                            with self._lock:
+                                self._active_arduino = arduino
+                            connected_port = arduino.connect(stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                return
                             self.status_changed.emit(
                                 f"Connected: {camera.model} ({serial_no}) + Arduino ({connected_port})"
                             )
+                        except InterruptedError:
+                            return
                         except Exception as exc:
+                            if self._stop_event.is_set():
+                                return
                             self.status_changed.emit(
                                 f"Arduino unavailable ({exc}) — falling back to Software Trigger"
                             )
                             use_hw_trigger = False
+                            with self._lock:
+                                self._active_arduino = None
                             arduino = None
 
+                    if self._stop_event.is_set():
+                        return
+
                     self._configure_camera_instance(camera, self._cam_cfg, use_hw_trigger)
-                    # Use generous ring buffer (32..128 frames) to prevent drops at 120 Hz
-                    buf_frames = int(np.clip(self._cam_cfg.frame_buffer_size // 32, 32, 128))
+                    # Generous ring buffer (64..256 frames) to absorb OS scheduling jitter up to 240 fps
+                    min_buf = 256 if self._target_fps >= 180 else 128
+                    buf_frames = int(np.clip(max(self._cam_cfg.frame_buffer_size // 16, min_buf), 64, 256))
                     camera.arm(buf_frames)
 
                     if use_hw_trigger and arduino is not None:
@@ -261,8 +408,17 @@ class ThorlabsArduinoSource(FrameSource):
                         )
 
                     t0 = time.perf_counter()
+                    last_frame_t = t0
                     frame_id = 0
-                    bit_shift = max(0, camera.bit_depth - 8)
+                    bit_shift = max(0, int(getattr(camera, "bit_depth", 8)) - 8)
+                    shift_buf: Optional[np.ndarray] = None
+                    n_channels = max(len(self._channels), 1)
+                    last_ard_fid16: Optional[int] = None
+                    last_ard_ch: Optional[int] = None
+                    last_sync_warn_t: float = 0.0
+                    consecutive_good_sync: int = 0
+                    sync_alarm_active: bool = False
+                    ard_err_reported: bool = False
 
                     while not self._stop_event.is_set():
                         # Apply live exposure/gain updates safely
@@ -272,29 +428,89 @@ class ThorlabsArduinoSource(FrameSource):
                         if pending is not None:
                             try:
                                 camera.exposure_time_us = int(pending.exposure_time_us)
-                                if camera.gain_range.max > 0:
+                                if getattr(getattr(camera, "gain_range", None), "max", 0) > 0:
                                     camera.gain = int(
                                         np.clip(pending.gain, camera.gain_range.min, camera.gain_range.max)
                                     )
                             except Exception:
                                 pass
 
+                        poll_t0 = time.perf_counter()
                         frame = camera.get_pending_frame_or_null()
                         if frame is None:
+                            if self._stop_event.is_set():
+                                break
+                            now_poll = time.perf_counter()
+                            if (now_poll - last_frame_t) >= self._no_frame_timeout_s:
+                                self.error_occurred.emit(
+                                    f"กล้องไม่ส่งเฟรมใหม่นานเกิน {self._no_frame_timeout_s:.1f} วินาที — "
+                                    "ตรวจสอบสาย USB 3.0 หรือสัญญาณ Trigger"
+                                )
+                                break
+                            if (now_poll - poll_t0) < 0.002:
+                                time.sleep(0.002)
                             continue
 
-                        raw = np.copy(frame.image_buffer)
-                        img8 = (raw >> bit_shift).astype(np.uint8) if bit_shift > 0 else raw.astype(np.uint8)
+                        now_t = time.perf_counter()
+                        last_frame_t = now_t
+
+                        # Single-allocation conversion from SDK buffer to immutable uint8 image
+                        src_buf = frame.image_buffer
+                        if bit_shift > 0:
+                            if shift_buf is None or shift_buf.shape != src_buf.shape or shift_buf.dtype != src_buf.dtype:
+                                shift_buf = np.empty_like(src_buf)
+                            np.right_shift(src_buf, bit_shift, out=shift_buf)
+                            img8 = shift_buf.astype(np.uint8, copy=True)
+                        else:
+                            img8 = np.array(src_buf, dtype=np.uint8, copy=True)
 
                         ard_pkt = arduino.pop_packet() if arduino is not None else None
+                        if arduino is not None and arduino.last_error and not ard_err_reported:
+                            ard_err_reported = True
+                            sync_alarm_active = True
+                            last_sync_warn_t = now_t
+                            self.sync_warning.emit(
+                                True,
+                                f"Arduino ขาดการเชื่อมต่อ ({arduino.last_error}) — ใช้ลำดับช่องสำรอง",
+                            )
+
                         if ard_pkt is not None:
                             ch_id = ard_pkt.channel_id
                             ir = float(ard_pkt.ir)
                             hr = float(ard_pkt.hr)
                             spo2 = float(ard_pkt.spo2)
+
+                            mismatch, reason = detect_arduino_sync_gap(
+                                last_ard_fid16,
+                                ard_pkt.frame_id_16,
+                                last_ard_ch,
+                                ard_pkt.channel_id,
+                                num_channels=n_channels,
+                            )
+                            last_ard_fid16 = ard_pkt.frame_id_16
+                            last_ard_ch = ard_pkt.channel_id
+                            if mismatch:
+                                self.sync_mismatch_count += 1
+                                consecutive_good_sync = 0
+                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                    sync_alarm_active = True
+                                    last_sync_warn_t = now_t
+                                    self.sync_warning.emit(True, reason)
+                            else:
+                                consecutive_good_sync += 1
+                                if sync_alarm_active and consecutive_good_sync >= n_channels * 15:
+                                    sync_alarm_active = False
+                                    self.sync_warning.emit(False, "")
                         else:
-                            ch_id = frame_id % max(len(self._channels), 1)
+                            ch_id = frame_id % n_channels
                             ir, hr, spo2 = 0.0, 0.0, 0.0
+                            if use_hw_trigger and arduino is not None and frame_id > n_channels and not ard_err_reported:
+                                self.sync_mismatch_count += 1
+                                consecutive_good_sync = 0
+                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                    sync_alarm_active = True
+                                    last_sync_warn_t = now_t
+                                    self.sync_warning.emit(True, "ไม่ได้รับแพ็กเก็ตซิงก์จาก Arduino — ช่องเลเซอร์อาจคลาดเคลื่อน")
 
                         # Dark frame calibration collection
                         with self._lock:
@@ -313,7 +529,7 @@ class ThorlabsArduinoSource(FrameSource):
 
                         pkt = FramePacket(
                             frame_id=frame_id,
-                            timestamp=time.perf_counter() - t0,
+                            timestamp=now_t - t0,
                             channel_id=ch_id,
                             wavelength_nm=self._wl_map.get(ch_id, 0),
                             image=img8,
@@ -322,14 +538,23 @@ class ThorlabsArduinoSource(FrameSource):
                             spo2=spo2,
                             source_name=f"thorlabs:{serial_no}",
                         )
-                        self.frame_ready.emit(pkt)
+                        self._dispatch_frame(pkt)
                         frame_id += 1
 
-                    camera.disarm()
+                    try:
+                        camera.disarm()
+                    except Exception:
+                        pass
         except Exception as exc:
             if arduino is not None:
                 arduino.send_camera_status(False)
-            self.error_occurred.emit(f"Hardware capture error: {exc}")
+            if not self._stop_event.is_set():
+                try:
+                    self.error_occurred.emit(f"Hardware capture error: {exc}")
+                except RuntimeError:
+                    pass
         finally:
+            with self._lock:
+                self._active_arduino = None
             if arduino is not None:
                 arduino.close()

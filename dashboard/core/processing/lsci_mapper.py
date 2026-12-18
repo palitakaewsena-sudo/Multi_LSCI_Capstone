@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -12,6 +14,10 @@ import numpy as np
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# Ensure Thai dataset/patient names render cleanly in exported PNG titles without missing-glyph warnings
+plt.rcParams["font.sans-serif"] = ["Leelawadee UI", "Tahoma", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
 
 from dashboard.core.models import ChannelConfig, LsciBatchResult, LsciChannelResult
 from dashboard.core.sources.replay_source import load_dark_std_map, scan_dataset_videos
@@ -24,6 +30,7 @@ def compute_temporal_lsci_from_video(
     dark_std_map: Optional[np.ndarray] = None,
     max_frames: int = 300,
     apply_fpn: bool = True,
+    cancel_event: Optional[threading.Event] = None,
 ) -> LsciChannelResult:
     """Stream frames from a video and compute Mean, Temporal K, and BFI (1/K^2)."""
     cap = cv2.VideoCapture(str(video_path))
@@ -36,6 +43,8 @@ def compute_temporal_lsci_from_video(
 
     try:
         while count < max_frames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("LSCI analysis cancelled by user.")
             ret, frame = cap.read()
             if not ret:
                 break
@@ -93,28 +102,55 @@ def run_lsci_dataset_analysis(
     max_frames: int = 300,
     apply_fpn: bool = True,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> LsciBatchResult:
-    """Process all wavelength videos in a dataset directory + compute wavelength differencing."""
+    """Process all wavelength videos in parallel (4 workers) + compute wavelength differencing."""
     folder = Path(dataset_dir)
     videos, dark_paths, _ = scan_dataset_videos(folder, channels_cfg)
     if not videos:
         raise RuntimeError(f"No video files found in {folder}")
 
     results: dict[int, LsciChannelResult] = {}
-    total = len(videos)
+    items = sorted(videos.items())
+    total = len(items)
 
-    for idx, (ch_id, (wl, vpath)) in enumerate(sorted(videos.items()), start=1):
-        if progress_cb:
-            progress_cb(int((idx - 1) / max(total, 1) * 85), f"Processing CH{ch_id} ({wl} nm)...")
+    if progress_cb:
+        progress_cb(5, f"กำลังประมวลผล {total} ช่องสัญญาณพร้อมกัน...")
+
+    def _run_channel(ch_id: int, wl: int, vpath: Path) -> tuple[int, LsciChannelResult]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("LSCI analysis cancelled by user.")
         dmap = load_dark_std_map(dark_paths[ch_id]) if ch_id in dark_paths else None
-        results[ch_id] = compute_temporal_lsci_from_video(
+        res = compute_temporal_lsci_from_video(
             video_path=vpath,
             channel_id=ch_id,
             wavelength_nm=wl,
             dark_std_map=dmap,
             max_frames=max_frames,
             apply_fpn=apply_fpn,
+            cancel_event=cancel_event,
         )
+        return ch_id, res
+
+    done_count = 0
+    with ThreadPoolExecutor(max_workers=min(4, max(1, total))) as pool:
+        futures = {
+            pool.submit(_run_channel, ch_id, wl, vpath): (ch_id, wl)
+            for ch_id, (wl, vpath) in items
+        }
+        for fut in as_completed(futures):
+            ch_id, wl = futures[fut]
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("LSCI analysis cancelled by user.")
+            cid, res = fut.result()
+            results[cid] = res
+            done_count += 1
+            if progress_cb:
+                pct = 5 + int((done_count / max(total, 1)) * 80)
+                progress_cb(pct, f"ประมวลผลเสร็จ CH{ch_id} ({wl} nm) [{done_count}/{total}]")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("LSCI analysis cancelled by user.")
 
     if progress_cb:
         progress_cb(90, "Computing wavelength differencing maps...")

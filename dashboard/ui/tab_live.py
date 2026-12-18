@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import threading
 import time
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -31,15 +34,27 @@ from dashboard.config_manager import (
     save_app_config,
 )
 from dashboard.core.alarms import AlarmManager, AlarmPriority
-from dashboard.core.models import AppConfig, FramePacket, PatientInfo, RealtimeMetrics
+from dashboard.core.models import (
+    AppConfig,
+    FramePacket,
+    PatientInfo,
+    RealtimeMetrics,
+    max_safe_exposure_us,
+)
 from dashboard.core.processing.realtime_engine import RealtimeMetricsEngine
-from dashboard.core.processing.recorder import SessionRecorder, save_snapshot_to_path
+from dashboard.core.processing.recorder import (
+    SessionRecorder,
+    save_snapshot_to_path,
+    transcode_raw_session,
+)
 from dashboard.core.sources.base import FrameSource
 from dashboard.core.sources.replay_source import ReplaySource, load_dark_std_map, scan_dataset_videos
 from dashboard.core.sources.thorlabs_camera import (
+    HardwareDiagnostics,
+    HardwareProbeWorker,
     ThorlabsArduinoSource,
-    probe_thorlabs_hardware,
 )
+from dashboard.core.sources.webcam_source import WebcamSource
 from dashboard.ui.dialogs import (
     PatientInfoDialog,
     SystemSettingsDialog,
@@ -79,10 +94,74 @@ def _icon_btn(ico_name: str, tooltip: str, size_px: int = 28, ico_px: int = 15) 
     return btn
 
 
+def _is_qthread_running(worker: Optional[QThread]) -> bool:
+    if worker is None:
+        return False
+    try:
+        return worker.isRunning()
+    except RuntimeError:
+        return False
+
+
+class _TranscodeWorker(QThread):
+    """Background worker draining slow-disk spool (if needed) and converting raw_spool.bin to .mkv."""
+
+    progress = Signal(int, str)
+    finished_transcode = Signal(object, object, bool, int, int)  # (dir, outputs, auto_completed, written, dropped)
+    failed = Signal(object, str)
+
+    def __init__(
+        self,
+        session_dir: Path,
+        auto_completed: bool,
+        written_frames: int,
+        dropped_frames: int,
+        pending_recorder: Optional[SessionRecorder] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.session_dir = Path(session_dir)
+        self.auto_completed = auto_completed
+        self.written_frames = written_frames
+        self.dropped_frames = dropped_frames
+        self._pending_recorder = pending_recorder
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            if self._pending_recorder is not None:
+                self.progress.emit(0, f"กำลังเขียนเฟรมคงค้างลงดิสก์ ({self.session_dir.name})...")
+                self._pending_recorder.stop(timeout_s=120.0)
+                self.written_frames = self._pending_recorder.written_frames
+                self.dropped_frames = self._pending_recorder.dropped_frames
+                self._pending_recorder = None
+            if self._cancel_event.is_set():
+                return
+            outputs = transcode_raw_session(
+                self.session_dir,
+                progress_cb=lambda p, m: self.progress.emit(p, m),
+                delete_raw_on_success=True,
+                cancel_event=self._cancel_event,
+            )
+            self.finished_transcode.emit(
+                self.session_dir,
+                outputs,
+                self.auto_completed,
+                self.written_frames,
+                self.dropped_frames,
+            )
+        except Exception as exc:
+            self.failed.emit(self.session_dir, str(exc))
+
+
 class LiveTab(QWidget):
     """Clean neutral-gray laboratory acquisition console with icon-driven compact controls."""
 
     status_message = Signal(str)
+    health_status_updated = Signal(str)
     dataset_ready_for_analysis = Signal(str)
     hardware_status_updated = Signal(str, str, str, str)  # cam_txt, cam_lvl, sen_txt, sen_lvl
     roi_updated = Signal(int, int, int, int)
@@ -95,11 +174,12 @@ class LiveTab(QWidget):
         out_p = Path(self.cfg.acquisition.output_dir)
         self.storage_dir = out_p if out_p.is_absolute() else (REPO_ROOT / out_p)
         self._last_snap_dir = self.storage_dir / "snapshots"
-        self.engine = RealtimeMetricsEngine(max_history=360, spatial_window=7)
+        self.engine = RealtimeMetricsEngine(max_history=600, spatial_window=7)
         self.recorder = SessionRecorder(
             output_dir=self.storage_dir,
             codec=self.cfg.acquisition.video_codec,
             fps_per_channel=max(1.0, self.cfg.acquisition.target_fps / max(len(self.cfg.channels), 1)),
+            queue_maxsize=600,
         )
 
         self._source: Optional[FrameSource] = None
@@ -108,8 +188,28 @@ class LiveTab(QWidget):
         self._last_saved_session: Optional[Path] = None
         self._stacked_lasers = False
         self._replay_paused = False
+        self._is_active_tab = True
         self._muted_labels: list[QLabel] = []
         self._section_icons: list[tuple[QLabel, str]] = []
+
+        # Thread-safe Mailbox between Acquisition Thread and Main UI Thread
+        self._mailbox_lock = threading.Lock()
+        self._mailbox_frames: dict[int, tuple[int, np.ndarray]] = {}
+        self._mailbox_dirty_channels: set[int] = set()
+        self._mailbox_metrics: Optional[RealtimeMetrics] = None
+
+        # Dirty-state caches & rate-separated UI tick timestamps
+        self._last_pill_key: Optional[tuple] = None
+        self._last_health_text: str = ""
+        self._last_video_tick: float = 0.0
+        self._last_wave_tick: float = 0.0
+        self._last_kpi_tick: float = 0.0
+
+        # Background workers (Hardware probe & .mkv transcoding)
+        self._probe_worker: Optional[HardwareProbeWorker] = None
+        self._probe_silent: bool = True
+        self._transcode_workers: list[_TranscodeWorker] = []
+        self._transcode_status_text: str = "พร้อม"
 
         self._build_ui()
         self._populate_datasets()
@@ -118,9 +218,10 @@ class LiveTab(QWidget):
         self.refresh_device_status(silent=True)
         self._check_timing_alarm()
 
-        # 30 Hz UI redraw timer decoupled from 120 Hz acquisition
+        # Master ~33 Hz lightweight scheduler staggering video (~18/9 Hz), plots (~12 Hz), and KPIs (~4 Hz)
+        # so heavy redraw tasks never collide on the same tick (keeps avg < 3 ms, max < 20 ms)
         self._ui_timer = QTimer(self)
-        self._ui_timer.setInterval(33)
+        self._ui_timer.setInterval(30)
         self._ui_timer.timeout.connect(self._on_ui_tick)
         self._ui_timer.start()
 
@@ -200,7 +301,13 @@ class LiveTab(QWidget):
         lay.addLayout(self._section_header("video", "แหล่งสัญญาณ"))
 
         self.source_mode_combo = QComboBox()
-        self.source_mode_combo.addItems(["วิดีโอตัวอย่าง (Replay)", "กล้องจริง (CS135MUN + Arduino)"])
+        self.source_mode_combo.addItems(
+            [
+                "วิดีโอตัวอย่าง (Replay)",
+                "กล้องจริง (CS135MUN + Arduino)",
+                "กล้องเว็บแคมทดสอบ (Webcam Test)",
+            ]
+        )
         self.source_mode_combo.currentIndexChanged.connect(self._on_source_mode_changed)
         lay.addWidget(self.source_mode_combo)
 
@@ -213,6 +320,15 @@ class LiveTab(QWidget):
         self.browse_ds_btn.clicked.connect(self._browse_dataset)
         ds_row.addWidget(self.browse_ds_btn)
         lay.addLayout(ds_row)
+
+        self.webcam_combo = QComboBox()
+        self.webcam_combo.addItem("Cam 0 (กล้องหลัก)", 0)
+        self.webcam_combo.addItem("Cam 1 (กล้องเสริม)", 1)
+        self.webcam_combo.addItem("Cam 2", 2)
+        self.webcam_combo.addItem("Cam 3", 3)
+        self.webcam_combo.setVisible(False)
+        self.webcam_combo.currentIndexChanged.connect(self._on_webcam_index_changed)
+        lay.addWidget(self.webcam_combo)
 
         stream_row = QHBoxLayout()
         stream_row.setSpacing(6)
@@ -514,7 +630,7 @@ class LiveTab(QWidget):
                 )
 
         self._set_timer_style(active=self.recorder.active)
-        self._update_stability_pill()
+        self._update_stability_pill(force=True)
         self._update_start_button_state()
         self.viewport.refresh_theme()
 
@@ -522,8 +638,14 @@ class LiveTab(QWidget):
         running = self._source is not None and self._source.is_running()
         is_hw = isinstance(self._source, ThorlabsArduinoSource)
         is_replay = isinstance(self._source, ReplaySource)
+        is_webcam = isinstance(self._source, WebcamSource)
         if running:
-            self.live_btn.setText("หยุดเลเซอร์ / ภาพสด" if is_hw else "หยุดภาพสด")
+            if is_hw:
+                self.live_btn.setText("หยุดเลเซอร์ / ภาพสด")
+            elif is_webcam:
+                self.live_btn.setText("หยุดกล้องเว็บแคม")
+            else:
+                self.live_btn.setText("หยุดภาพสด")
             self.live_btn.setIcon(svg_icon("stop", COLORS["alarm_high"], 14))
             self.live_btn.setProperty("accent", "danger")
         else:
@@ -557,7 +679,7 @@ class LiveTab(QWidget):
             f"background: transparent; font-family: {TABULAR_FONT}; font-size: 40px; font-weight: 700; color: {fg};"
         )
 
-    def _update_stability_pill(self) -> None:
+    def _update_stability_pill(self, force: bool = False) -> None:
         m = self._last_metrics
         if m is None or self._source is None or not self._source.is_running():
             fg, bg, bd = COLORS["text_muted"], COLORS["bg_card"], COLORS["border"]
@@ -571,6 +693,11 @@ class LiveTab(QWidget):
         else:
             fg, bg, bd = COLORS["accent_green"], COLORS["ok_green_bg"], COLORS["accent_green"]
             ico, txt = "check_circle", "มือนิ่ง — พร้อมบันทึก"
+
+        key = (ico, txt, fg, bg, bd)
+        if not force and key == self._last_pill_key:
+            return
+        self._last_pill_key = key
 
         self.stability_ico.setPixmap(svg_pixmap(ico, fg, 15))
         self.stability_lbl.setText(txt)
@@ -650,19 +777,52 @@ class LiveTab(QWidget):
         self.storage_lbl.setText(s)
 
     def _check_timing_alarm(self) -> None:
-        over = (self.cfg.acquisition.target_fps >= 120) and (self.cfg.camera.exposure_time_us > 7200)
+        target_fps = int(self.cfg.acquisition.target_fps)
+        exp_us = int(self.cfg.camera.exposure_time_us)
+        period_us, safe_us = max_safe_exposure_us(target_fps)
+        over = exp_us > safe_us
         self.alarm_mgr.set_condition(
             "EXP_120HZ",
             active=over,
             priority=AlarmPriority.MEDIUM,
-            message=f"Exposure {self.cfg.camera.exposure_time_us} µs เกิน 7.2 ms (120 Hz)",
+            message=f"Exposure {exp_us:,} µs เกินค่าแนะนำ {safe_us:,} µs ({target_fps} Hz, คาบ {period_us:,} µs)",
         )
 
     def refresh_device_status(self, silent: bool = False) -> None:
-        diag = probe_thorlabs_hardware()
-        is_replay = self.source_mode_combo.currentIndex() == 0
+        """Probe Thorlabs SDK & COM ports asynchronously in a QThread to avoid UI freezes."""
+        if _is_qthread_running(self._probe_worker):
+            self._probe_silent = self._probe_silent and silent
+            return
 
-        if diag.detected_cameras:
+        self._probe_silent = silent
+        if not silent:
+            self.status_message.emit("กำลังค้นหาอุปกรณ์กล้องและ COM Port...")
+        worker = HardwareProbeWorker(self)
+        worker.finished_probe.connect(self._on_hardware_probe_finished)
+        worker.finished.connect(lambda w=worker: self._cleanup_probe_worker(w))
+        self._probe_worker = worker
+        worker.start()
+
+    def _cleanup_probe_worker(self, worker: HardwareProbeWorker) -> None:
+        if self._probe_worker is worker:
+            self._probe_worker = None
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_hardware_probe_finished(self, diag: HardwareDiagnostics) -> None:
+        silent = self._probe_silent
+        self._probe_worker = None
+        mode_idx = self.source_mode_combo.currentIndex()
+        is_replay = mode_idx == 0
+        is_webcam = mode_idx == 2
+
+        if is_webcam:
+            cam_idx = int(self.webcam_combo.currentData() or 0)
+            cam_txt, cam_lvl = f"Cam {cam_idx}", "ok"
+            self.alarm_mgr.set_condition("NO_CAMERA", active=False)
+        elif diag.detected_cameras:
             cam_txt, cam_lvl = f"{diag.detected_cameras[0]}", "ok"
             self.alarm_mgr.set_condition("NO_CAMERA", active=False)
         elif is_replay:
@@ -677,7 +837,10 @@ class LiveTab(QWidget):
                 message="ไม่พบกล้อง CS135MUN (ปิด ThorImageCAM แล้วเช็กสาย USB)",
             )
 
-        if diag.serial_ports:
+        if is_webcam:
+            sen_txt, sen_lvl = "Sim", "normal"
+            self.alarm_mgr.set_condition("NO_ARDUINO", active=False)
+        elif diag.serial_ports:
             sen_txt, sen_lvl = f"{diag.serial_ports[0][0]}", "ok"
             self.alarm_mgr.set_condition("NO_ARDUINO", active=False)
         elif is_replay:
@@ -689,7 +852,7 @@ class LiveTab(QWidget):
                 "NO_ARDUINO",
                 active=True,
                 priority=AlarmPriority.MEDIUM,
-                message="ไม่พบพอร์ต Arduino 120 Hz",
+                message="ไม่พบพอร์ต Arduino Sync",
             )
 
         self.hardware_status_updated.emit(cam_txt, cam_lvl, sen_txt, sen_lvl)
@@ -750,11 +913,20 @@ class LiveTab(QWidget):
 
     def _on_source_mode_changed(self, idx: int) -> None:
         is_replay = idx == 0
+        is_webcam = idx == 2
         self.dataset_combo.setVisible(is_replay)
         self.browse_ds_btn.setVisible(is_replay)
+        self.webcam_combo.setVisible(is_webcam)
         if self._source is not None and self._source.is_running():
             self.stop_stream()
         self.refresh_device_status(silent=True)
+
+    def _on_webcam_index_changed(self, _idx: int) -> None:
+        if self.source_mode_combo.currentIndex() == 2:
+            cam_idx = int(self.webcam_combo.currentData() or 0)
+            self.hardware_status_updated.emit(f"Cam {cam_idx}", "ok", "Sim", "normal")
+            if isinstance(self._source, WebcamSource) and self._source.is_running():
+                self.start_stream()
 
     def _on_stack_mode_toggled(self, checked: bool) -> None:
         self._stacked_lasers = checked
@@ -775,16 +947,61 @@ class LiveTab(QWidget):
         else:
             self.start_stream()
 
+    def set_tab_active(self, active: bool) -> None:
+        """Pause Tab 1 visual rendering while user views Tab 2/3 (acquisition & recording keep running)."""
+        was_active = self._is_active_tab
+        self._is_active_tab = bool(active)
+        if self._is_active_tab and not was_active:
+            # Force immediate catch-up redraw on return to Tab 1
+            self._last_video_tick = 0.0
+            self._last_wave_tick = 0.0
+            self._last_kpi_tick = 0.0
+
+    def has_active_transcode(self) -> bool:
+        return any(_is_qthread_running(w) for w in list(self._transcode_workers))
+
+    def wait_for_transcodes(self, timeout_ms: int = 30000) -> bool:
+        all_done = True
+        for w in list(self._transcode_workers):
+            if _is_qthread_running(w) and not w.wait(timeout_ms):
+                all_done = False
+        return all_done
+
     def start_stream(self) -> None:
         self.stop_stream()
         self.engine.reset_history()
+        self.viewport.reset_roi_for_new_source()
+        with self._mailbox_lock:
+            self._mailbox_frames.clear()
+            self._mailbox_dirty_channels.clear()
+            self._mailbox_metrics = None
+        self._last_metrics = None
         self.alarm_mgr.set_condition("HARDWARE_FAULT", active=False)
+        self.alarm_mgr.set_condition("SYNC_MISMATCH", active=False)
 
-        use_hardware = self.source_mode_combo.currentIndex() == 1
-        if use_hardware:
-            self._source = ThorlabsArduinoSource(
-                self.cfg.camera, self.cfg.arduino, self.cfg.channels, parent=self
+        mode_idx = self.source_mode_combo.currentIndex()
+        if mode_idx == 1:
+            hw_src = ThorlabsArduinoSource(
+                self.cfg.camera,
+                self.cfg.arduino,
+                self.cfg.channels,
+                target_fps=self.cfg.acquisition.target_fps,
+                parent=self,
             )
+            hw_src.sync_warning.connect(self._on_sync_warning)
+            hw_src.link_warning.connect(self._on_link_warning)
+            self._source = hw_src
+            stream_badge = "live_laser"
+        elif mode_idx == 2:
+            cam_idx = int(self.webcam_combo.currentData() or 0)
+            w_src = WebcamSource(
+                device_index=cam_idx,
+                channels=self.cfg.channels,
+                parent=self,
+            )
+            self.viewport.set_available_channels(w_src.loaded_channels)
+            self._source = w_src
+            stream_badge = "webcam"
         else:
             ds_path = self.dataset_combo.currentData()
             if not ds_path:
@@ -794,37 +1011,94 @@ class LiveTab(QWidget):
             src.set_loop(True)
             self.viewport.set_available_channels(src.loaded_channels)
             self._source = src
+            stream_badge = "replay"
 
-        self._source.frame_ready.connect(self._on_frame_packet)
+        # Use thread-safe Mailbox sink on acquisition thread instead of 120–240 Hz Qt signals
+        self._source.set_frame_sink(self._on_frame_sink)
         self._source.status_changed.connect(self.status_message.emit)
         self._source.error_occurred.connect(self._on_source_error)
         self._source.dark_frame_captured.connect(self._on_dark_frame_captured)
         self._source.start_stream()
-        self.viewport.set_stream_state("live_laser" if use_hardware else "replay")
+        self.viewport.set_stream_state(stream_badge)
         self._refresh_live_btn_visual()
 
-    def stop_stream(self) -> None:
+    def stop_stream(self, closing: bool = False) -> None:
         if self.recorder.active:
-            self._finish_recording(auto_completed=False)
-        if self._source is not None:
-            self._source.stop_stream()
-            self._source.deleteLater()
-            self._source = None
+            self._finish_recording(auto_completed=False, start_transcode=not closing)
+        old_src = self._source
+        self._source = None
+        if old_src is not None:
+            old_src.set_frame_sink(None)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                for sig in (
+                    old_src.status_changed,
+                    old_src.error_occurred,
+                    old_src.dark_frame_captured,
+                    getattr(old_src, "sync_warning", None),
+                    getattr(old_src, "link_warning", None),
+                ):
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
+            old_src.stop_stream()
+            if not old_src.has_retired_worker:
+                try:
+                    old_src.deleteLater()
+                except RuntimeError:
+                    pass
         self.alarm_mgr.set_condition("HAND_MOTION", active=False)
         self.alarm_mgr.set_condition("SENSOR_SATURATED", active=False)
+        self.alarm_mgr.set_condition("SYNC_MISMATCH", active=False)
+        self.viewport.set_recording_mode(False)
         self.viewport.set_stream_state("standby")
         self._refresh_live_btn_visual()
         self._update_stability_pill()
 
+    def _on_sync_warning(self, is_mismatch: bool, msg: str) -> None:
+        if self.sender() is not None and self.sender() is not self._source:
+            return
+        if is_mismatch:
+            self.alarm_mgr.set_condition(
+                "SYNC_MISMATCH",
+                active=True,
+                priority=AlarmPriority.MEDIUM,
+                message=msg or "ตรวจพบเฟรมหลุดซิงก์กับ Arduino",
+            )
+            self.status_message.emit(msg)
+        else:
+            self.alarm_mgr.set_condition("SYNC_MISMATCH", active=False)
+
+    def _on_link_warning(self, degraded: bool, msg: str) -> None:
+        if self.sender() is not None and self.sender() is not self._source:
+            return
+        if degraded:
+            self.alarm_mgr.set_condition(
+                "USB_LINK_SLOW",
+                active=True,
+                priority=AlarmPriority.MEDIUM,
+                message="กล้องเป็น USB 2.0 — เสียบใหม่ในพอร์ต USB 3.0",
+            )
+            self.status_message.emit(msg)
+        else:
+            self.alarm_mgr.set_condition("USB_LINK_SLOW", active=False)
+
     def _on_source_error(self, msg: str) -> None:
+        if self.sender() is not None and self.sender() is not self._source:
+            return
         self.alarm_mgr.set_condition(
             "HARDWARE_FAULT", active=True, priority=AlarmPriority.HIGH, message=msg
         )
         self.status_message.emit(f"Error: {msg}")
-        QMessageBox.warning(self, "อุปกรณ์ขัดข้อง", msg)
+        # Flush any active recording and stop hardware FIRST before showing a modal dialog
         self.stop_stream()
+        QMessageBox.warning(self, "อุปกรณ์ขัดข้อง", msg)
 
     def _on_dark_frame_captured(self, ch_id: int, std_map) -> None:
+        if self.sender() is not None and self.sender() is not self._source:
+            return
         self.engine.set_dark_map(ch_id, std_map)
         n_dark = len(self.engine.dark_maps)
         self.dark_btn.setText(f"Dark {n_dark}/4")
@@ -900,7 +1174,7 @@ class LiveTab(QWidget):
             QMessageBox.warning(self, "บันทึกภาพไม่สำเร็จ", str(exc))
 
     # ------------------------------------------------------------------
-    # Recording Lifecycle
+    # Recording Lifecycle (Instant Full-Res Raw Spool + Background .mkv Transcode)
     # ------------------------------------------------------------------
     def _on_start_record_clicked(self) -> None:
         if self.recorder.active:
@@ -909,8 +1183,36 @@ class LiveTab(QWidget):
             self._open_patient_dialog()
             if not self.patient.is_valid:
                 return
+
+        # Check free disk space BEFORE starting camera/replay stream to avoid leaking an active stream
+        cur_img = self.viewport.get_current_image()
+        if cur_img is not None:
+            est_h, est_w = cur_img.shape[:2]
+        else:
+            est_w = max(64, self.cfg.camera.roi_w // max(1, self.cfg.camera.bin_x))
+            est_h = max(64, self.cfg.camera.roi_h // max(1, self.cfg.camera.bin_y))
+        self.recorder.base_dir = self.storage_dir
+        has_space, free_mb, req_mb = self.recorder.check_disk_space(
+            width=est_w,
+            height=est_h,
+            target_fps=self.cfg.acquisition.target_fps,
+            duration_s=self.cfg.acquisition.duration_s,
+        )
+        if not has_space:
+            QMessageBox.warning(
+                self,
+                "พื้นที่ดิสก์ไม่เพียงพอ",
+                f"พื้นที่ว่างในดิสก์ไม่พอสำหรับการบันทึก ({self.cfg.acquisition.target_fps} Hz · {self.cfg.acquisition.duration_s}s)\n\n"
+                f"พื้นที่ว่างคงเหลือ: {free_mb:,.0f} MB\n"
+                f"พื้นที่ที่แนะนำ (ไฟล์ดิบ + แปลง .mkv): {req_mb:,.0f} MB\n\n"
+                f"กรุณาล้างพื้นที่หรือเปลี่ยนโฟลเดอร์ปลายทางก่อนเริ่มบันทึก",
+            )
+            return
+
         if self._source is None or not self._source.is_running():
             self.start_stream()
+        if self._source is None or not self._source.is_running():
+            return
 
         m = self._last_metrics
         warnings: list[str] = []
@@ -929,17 +1231,48 @@ class LiveTab(QWidget):
             if reply != QMessageBox.Yes:
                 return
 
-        self.recorder.base_dir = self.storage_dir
         self.recorder.codec = self.cfg.acquisition.video_codec
-        out_dir = self.recorder.start(patient=self.patient)
+        self.recorder.fps_per_channel = max(
+            1.0, self.cfg.acquisition.target_fps / max(len(self.cfg.channels), 1)
+        )
+        # Switch viewport to low-CPU recording preview (no disarm/re-arm!)
+        self.viewport.set_recording_mode(True)
+        out_dir = self.recorder.start(patient=self.patient, frame_shape=(est_h, est_w))
         self._rec_start_wall = time.perf_counter()
         self._set_timer_style(active=True)
         self._update_start_button_state()
-        self.status_message.emit(f"กำลังบันทึกไปที่: {out_dir}")
+        self.status_message.emit(f"กำลังบันทึกความละเอียดเต็ม (Raw Spool) ไปที่: {out_dir}")
 
-    def _finish_recording(self, auto_completed: bool) -> None:
-        self.recorder.save_dark_maps(self.engine.dark_maps)
-        saved_dir = self.recorder.stop()
+    def _finish_recording(self, auto_completed: bool, start_transcode: bool = True) -> None:
+        if not self.recorder.active and not self.recorder.is_draining:
+            return
+        self.viewport.set_recording_mode(False)
+        rec = self.recorder
+        rec.save_dark_maps(self.engine.dark_maps)
+        rec.request_stop()
+
+        # Fast-path join (completes in < 10 ms on normal SSD); if slow disk still draining,
+        # hand the pending recorder off to the background worker so Main Thread NEVER freezes!
+        finished_fast = rec.wait_stopped(timeout_s=0.15)
+        saved_dir = rec.session_dir
+        written_frames = rec.written_frames
+        dropped_frames = rec.dropped_frames
+        pending_rec: Optional[SessionRecorder] = None
+
+        if not finished_fast:
+            pending_rec = rec
+            self.recorder = SessionRecorder(
+                output_dir=self.storage_dir,
+                codec=self.cfg.acquisition.video_codec,
+                fps_per_channel=max(
+                    1.0, self.cfg.acquisition.target_fps / max(len(self.cfg.channels), 1)
+                ),
+                queue_maxsize=rec.queue_maxsize,
+                max_buffer_mb=rec.max_buffer_mb,
+            )
+            if not start_transcode:
+                pending_rec.wait_stopped(timeout_s=2.0)
+
         self._rec_start_wall = None
         self.timer_lbl.setText("--:--")
         self._set_timer_style(active=False)
@@ -947,24 +1280,113 @@ class LiveTab(QWidget):
 
         if saved_dir is not None:
             self._last_saved_session = saved_dir
-            self.dataset_combo.addItem(saved_dir.name, str(saved_dir))
-            self.dataset_combo.setCurrentIndex(self.dataset_combo.count() - 1)
-            self.status_message.emit(f"บันทึกเสร็จแล้ว: {saved_dir.name}")
-            if auto_completed:
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Information)
-                box.setWindowTitle("บันทึกเสร็จสิ้น")
-                box.setText(
-                    f"บันทึกครบเวลาแล้ว ({self.recorder.frame_count} เฟรม)\nตำแหน่งไฟล์:\n{saved_dir}"
+            if start_transcode:
+                self._start_background_transcode(
+                    saved_dir,
+                    auto_completed=auto_completed,
+                    written_frames=written_frames,
+                    dropped_frames=dropped_frames,
+                    pending_recorder=pending_rec,
                 )
-                analyze_btn = box.addButton("เปิดหน้าวิเคราะห์", QMessageBox.AcceptRole)
-                open_btn = box.addButton("เปิดโฟลเดอร์", QMessageBox.ActionRole)
-                box.addButton("ปิด", QMessageBox.RejectRole)
-                box.exec()
-                if box.clickedButton() == analyze_btn:
-                    self.dataset_ready_for_analysis.emit(str(saved_dir))
-                elif box.clickedButton() == open_btn:
-                    open_folder_in_explorer(saved_dir)
+
+    def _start_background_transcode(
+        self,
+        session_dir: Path,
+        auto_completed: bool,
+        written_frames: int,
+        dropped_frames: int,
+        pending_recorder: Optional[SessionRecorder] = None,
+    ) -> None:
+        self._transcode_status_text = "กำลังเขียนดิสก์..." if pending_recorder is not None else "กำลังแปลง 0%"
+        self._emit_health_status(force=True)
+        if pending_recorder is not None:
+            self.status_message.emit("กำลังเขียนเฟรมคงค้างลงดิสก์และแปลงเป็น .mkv เบื้องหลัง...")
+        else:
+            self.status_message.emit(
+                f"บันทึกดิบเสร็จแล้ว ({written_frames} เฟรม) — กำลังแปลงเป็น .mkv เบื้องหลัง..."
+            )
+
+        worker = _TranscodeWorker(
+            session_dir=session_dir,
+            auto_completed=auto_completed,
+            written_frames=written_frames,
+            dropped_frames=dropped_frames,
+            pending_recorder=pending_recorder,
+            parent=self,
+        )
+        worker.progress.connect(self._on_transcode_progress)
+        worker.finished_transcode.connect(self._on_transcode_finished)
+        worker.failed.connect(self._on_transcode_failed)
+        worker.finished.connect(lambda w=worker: self._cleanup_transcode_worker(w))
+        self._transcode_workers.append(worker)
+        worker.start()
+
+    def _cleanup_transcode_worker(self, worker: _TranscodeWorker) -> None:
+        if worker in self._transcode_workers:
+            self._transcode_workers.remove(worker)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+        if not self.has_active_transcode():
+            self._transcode_status_text = "พร้อม"
+            self._emit_health_status(force=True)
+
+    def _on_transcode_progress(self, pct: int, msg: str) -> None:
+        self._transcode_status_text = f"กำลังแปลง {pct}%"
+        self._emit_health_status(force=True)
+        self.status_message.emit(msg)
+
+    def _on_transcode_finished(
+        self,
+        saved_dir: Path,
+        outputs: dict,
+        auto_completed: bool,
+        written_frames: int,
+        dropped_frames: int,
+    ) -> None:
+        self._last_saved_session = saved_dir
+        existing = [self.dataset_combo.itemData(i) for i in range(self.dataset_combo.count())]
+        if str(saved_dir) not in existing:
+            # Add without interrupting any active live/replay stream or concurrent recording
+            busy_stream = self.recorder.active or (self._source is not None and self._source.is_running())
+            if busy_stream:
+                self.dataset_combo.blockSignals(True)
+            self.dataset_combo.addItem(saved_dir.name, str(saved_dir))
+            if not busy_stream:
+                self.dataset_combo.setCurrentIndex(self.dataset_combo.count() - 1)
+            else:
+                self.dataset_combo.blockSignals(False)
+        drop_note = f" (Drop: {dropped_frames})" if dropped_frames > 0 else ""
+        self.status_message.emit(
+            f"แปลงไฟล์ .mkv เสร็จสมบูรณ์: {saved_dir.name} ({written_frames} เฟรม{drop_note})"
+        )
+        if auto_completed:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Information)
+            box.setWindowTitle("บันทึกและแปลงไฟล์เสร็จสิ้น")
+            box.setText(
+                f"บันทึกและแปลงวิดีโอ .mkv ครบถ้วนแล้ว ({written_frames} เฟรม{drop_note})\n"
+                f"จำนวนช่องวิดีโอ: {len(outputs)} ช่อง\n"
+                f"ตำแหน่งไฟล์:\n{saved_dir}"
+            )
+            analyze_btn = box.addButton("เปิดหน้าวิเคราะห์", QMessageBox.AcceptRole)
+            open_btn = box.addButton("เปิดโฟลเดอร์", QMessageBox.ActionRole)
+            box.addButton("ปิด", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() == analyze_btn:
+                self.dataset_ready_for_analysis.emit(str(saved_dir))
+            elif box.clickedButton() == open_btn:
+                open_folder_in_explorer(saved_dir)
+
+    def _on_transcode_failed(self, saved_dir: Path, err: str) -> None:
+        self.status_message.emit(f"แปลงไฟล์ .mkv ไม่สำเร็จ ({saved_dir.name}): {err}")
+        QMessageBox.warning(
+            self,
+            "แปลงไฟล์ .mkv ไม่สำเร็จ",
+            f"เกิดข้อผิดพลาดระหว่างแปลงไฟล์ {saved_dir.name}:\n{err}\n\n"
+            f"ไฟล์ดิบ raw_spool.bin ยังคงถูกเก็บไว้ในโฟลเดอร์เพื่อป้องกันข้อมูลสูญหาย",
+        )
 
     def _send_current_to_analysis(self) -> None:
         target = str(self._last_saved_session) if self._last_saved_session else self.dataset_combo.currentData()
@@ -972,68 +1394,137 @@ class LiveTab(QWidget):
             self.dataset_ready_for_analysis.emit(str(target))
 
     # ------------------------------------------------------------------
-    # Frame Ingestion & 30 Hz UI Redraw
+    # Thread-Safe Mailbox Ingestion & Rate-Separated UI Redraw
     # ------------------------------------------------------------------
-    def _on_frame_packet(self, pkt: FramePacket) -> None:
-        self.viewport.update_frame(pkt.channel_id, pkt.wavelength_nm, pkt.image)
-        self._last_metrics = self.engine.process(pkt)
-        if self.recorder.active:
+    def _on_frame_sink(self, pkt: FramePacket) -> None:
+        """Runs directly on Acquisition Thread: O(1) spool enqueue + fast metrics + mailbox overwrite."""
+        is_rec = self.recorder.active
+        if is_rec:
             self.recorder.write_frame(pkt)
 
-    def _on_ui_tick(self) -> None:
-        self.viewport.refresh_display()
+        # Pause slow-path spatial K during 240 fps recording to dedicate CPU to capture & spool
+        metrics = self.engine.process(pkt, compute_spatial=False if is_rec else None)
 
-        if self.recorder.active and self._rec_start_wall is not None:
-            elapsed = time.perf_counter() - self._rec_start_wall
-            rem = max(0.0, float(self.cfg.acquisition.duration_s) - elapsed)
-            self.timer_lbl.setText(f"{int(rem) // 60:02d}:{int(rem) % 60:02d}")
-            self.start_rec_btn.setText(f"กำลังบันทึก ({self.recorder.frame_count})")
-            if rem <= 0.0:
-                self._finish_recording(auto_completed=True)
+        with self._mailbox_lock:
+            self._mailbox_frames[pkt.channel_id] = (pkt.wavelength_nm, pkt.image)
+            self._mailbox_dirty_channels.add(pkt.channel_id)
+            self._mailbox_metrics = metrics
 
+    def _on_frame_packet(self, pkt: FramePacket) -> None:
+        """Backward-compatible entry point delegating to mailbox sink."""
+        self._on_frame_sink(pkt)
+
+    def _emit_health_status(self, force: bool = False) -> None:
         m = self._last_metrics
-        if m is None:
-            return
-
-        self.hr_big_lbl.setText(f"{m.hr_bpm:.0f}" if m.hr_bpm > 0 else "--")
-        self.spo2_big_lbl.setText(f"{m.spo2:.0f}" if m.spo2 > 0 else "--")
-        self.tech_mini_lbl.setText(f"K {m.spatial_k:.2f} · {m.live_fps:.0f} fps")
-        self.viewport.update_exposure_readout(m.mean_intensity, m.max_intensity, m.clip_pct)
-        self._update_stability_pill()
-
-        # Keep hand-stability strictly in Tab 1's stability pill (avoid duplicating across Tab 2/3).
-        # Reserve top-bar global alarms for real hardware/exposure/saturation faults.
-        self.alarm_mgr.set_condition("HAND_MOTION", active=False)
-        if m.clip_pct >= 5.0:
-            self.alarm_mgr.set_condition(
-                "SENSOR_SATURATED",
-                active=True,
-                priority=AlarmPriority.HIGH,
-                message=f"แสงอิ่มตัว {m.clip_pct:.1f}% — ลด Exposure",
+        fps_val = m.live_fps if (m is not None and self._source is not None and self._source.is_running()) else 0.0
+        drops = self.recorder.dropped_frames
+        q_depth = self.recorder.queue_depth if self.recorder.active else 0
+        if self.recorder.active:
+            txt = (
+                f"FPS: {fps_val:5.1f}  |  Drop: {drops}  |  "
+                f"Q: {q_depth}/{self.recorder.effective_queue_maxsize}  |  MKV: กำลังอัดดิบ"
             )
         else:
-            self.alarm_mgr.set_condition("SENSOR_SATURATED", active=False)
+            txt = f"FPS: {fps_val:5.1f}  |  Drop: {drops}  |  MKV: {self._transcode_status_text}"
+        if force or txt != self._last_health_text:
+            self._last_health_text = txt
+            self.health_status_updated.emit(txt)
 
-        # Graph 1: cPPG
-        t_c, y_c = self.engine.get_cppg_series(window_s=10.0)
-        if len(t_c) >= 2:
-            self.curve_cppg.setData(t_c, y_c)
+    def _on_ui_tick(self) -> None:
+        now = time.perf_counter()
 
-        # Graph 2: 4-Laser NIR-iPPG
-        all_ippg = self.engine.get_all_ippg_series(window_s=10.0, normalize=True)
-        slot = 0
-        for ch_id, curve in sorted(self._ippg_curves.items()):
-            chk = self._laser_chks.get(ch_id)
-            if (chk is not None and not chk.isChecked()) or ch_id not in all_ippg:
-                curve.clear()
-                continue
-            _, t_i, y_i = all_ippg[ch_id]
-            if self._stacked_lasers:
-                curve.setData(t_i, y_i * 0.45 + slot * 3.2)
-                slot += 1
-            else:
-                curve.setData(t_i, y_i)
+        # Always drain latest metrics snapshot & enforce recording stop timer even on other tabs
+        with self._mailbox_lock:
+            latest_m = self._mailbox_metrics
+            dirty_frames: dict[int, tuple[int, np.ndarray]] = {}
+            if self._is_active_tab and self._mailbox_dirty_channels:
+                for ch_id in self._mailbox_dirty_channels:
+                    if ch_id in self._mailbox_frames:
+                        dirty_frames[ch_id] = self._mailbox_frames[ch_id]
+                self._mailbox_dirty_channels.clear()
+
+        if latest_m is not None:
+            self._last_metrics = latest_m
+
+        # Recording countdown (always active regardless of current tab)
+        if self.recorder.active and self._rec_start_wall is not None:
+            elapsed = now - self._rec_start_wall
+            rem = max(0.0, float(self.cfg.acquisition.duration_s) - elapsed)
+            if rem <= 0.0:
+                self._finish_recording(auto_completed=True)
+            elif (now - self._last_kpi_tick) >= 0.20:
+                self.timer_lbl.setText(f"{int(rem) // 60:02d}:{int(rem) % 60:02d}")
+                self.start_rec_btn.setText(f"กำลังบันทึก ({self.recorder.frame_count})")
+
+        # 1. Video Viewport (~18 Hz preview / ~9 Hz while recording; paused when viewing Tab 2/3)
+        did_heavy_paint = False
+        if self._is_active_tab:
+            for ch_id, (wl, img) in dirty_frames.items():
+                self.viewport.update_frame(ch_id, wl, img)
+            video_period = 0.110 if self.recorder.active else 0.055
+            if (now - self._last_video_tick) >= video_period:
+                self._last_video_tick = now
+                self.viewport.refresh_display()
+                did_heavy_paint = True
+
+        m = self._last_metrics
+
+        # 2. Numeric KPIs, Exposure, Stability, Alarms & Status Health (~4 Hz)
+        if (now - self._last_kpi_tick) >= 0.250:
+            self._last_kpi_tick = now
+            self._emit_health_status()
+            if m is not None:
+                if self._is_active_tab:
+                    self.hr_big_lbl.setText(f"{m.hr_bpm:.0f}" if m.hr_bpm > 0 else "--")
+                    self.spo2_big_lbl.setText(f"{m.spo2:.0f}" if m.spo2 > 0 else "--")
+                    self.tech_mini_lbl.setText(f"K {m.spatial_k:.2f} · {m.live_fps:.0f} fps")
+                    self.viewport.update_exposure_readout(m.mean_intensity, m.max_intensity, m.clip_pct)
+                    self._update_stability_pill()
+
+                # Keep hand-stability strictly in Tab 1's stability pill (avoid duplicating across Tab 2/3).
+                self.alarm_mgr.set_condition("HAND_MOTION", active=False)
+                if m.clip_pct >= 5.0:
+                    self.alarm_mgr.set_condition(
+                        "SENSOR_SATURATED",
+                        active=True,
+                        priority=AlarmPriority.HIGH,
+                        message=f"แสงอิ่มตัว {m.clip_pct:.1f}% — ลด Exposure",
+                    )
+                else:
+                    self.alarm_mgr.set_condition("SENSOR_SATURATED", active=False)
+
+        # 3. Waveforms: cPPG + 4-Laser NIR-iPPG (~12 Hz; staggered away from video paint & paused on Tab 2/3)
+        if (
+            self._is_active_tab
+            and not did_heavy_paint
+            and m is not None
+            and (now - self._last_wave_tick) >= 0.083
+        ):
+            self._last_wave_tick = now
+            t_c, y_c = self.engine.get_cppg_series(window_s=10.0, max_points=360)
+            if len(t_c) >= 2:
+                self.curve_cppg.setData(t_c, y_c, skipFiniteCheck=True)
+
+            all_ippg = self.engine.get_all_ippg_series(window_s=10.0, normalize=True, max_points=260)
+            slot = 0
+            for ch_id, curve in sorted(self._ippg_curves.items()):
+                chk = self._laser_chks.get(ch_id)
+                if (chk is not None and not chk.isChecked()) or ch_id not in all_ippg:
+                    curve.clear()
+                    continue
+                _, t_i, y_i = all_ippg[ch_id]
+                if self._stacked_lasers:
+                    curve.setData(t_i, y_i * 0.45 + slot * 3.2, skipFiniteCheck=True)
+                    slot += 1
+                else:
+                    curve.setData(t_i, y_i, skipFiniteCheck=True)
 
     def shutdown(self) -> None:
         self._ui_timer.stop()
-        self.stop_stream()
+        self.stop_stream(closing=True)
+        if _is_qthread_running(self._probe_worker):
+            self._probe_worker.wait(3000)
+        for w in list(self._transcode_workers):
+            if _is_qthread_running(w):
+                w.cancel()
+                w.wait(4000)

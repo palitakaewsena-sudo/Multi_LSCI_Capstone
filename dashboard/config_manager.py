@@ -15,8 +15,10 @@ from dashboard.core.models import (
     ChannelConfig,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG_PATH = REPO_ROOT / "Recording_camera" / "config.yaml"
+DASHBOARD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = DASHBOARD_DIR.parent
+DEFAULT_CONFIG_PATH = DASHBOARD_DIR / "config.yaml"
+LEGACY_CONFIG_PATH = REPO_ROOT / "Recording_camera" / "config.yaml"
 DEFAULT_SAMPLE_CANDIDATES = [
     REPO_ROOT.parent / "MS-LSCI" / "Allfile" / "video_data" / "flowat1mm_3ms",
     REPO_ROOT.parent / "MS-LSCI" / "Allfile" / "video_data",
@@ -24,17 +26,28 @@ DEFAULT_SAMPLE_CANDIDATES = [
 ]
 
 
+def _safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
 def discover_default_dataset_dir() -> str:
     """Return the first existing dataset directory with sample .mkv files."""
     for candidate in DEFAULT_SAMPLE_CANDIDATES:
-        if candidate.is_dir():
+        if not _safe_is_dir(candidate):
+            continue
+        try:
             if any(candidate.glob("*.mkv")) or any(candidate.glob("*.avi")):
                 return str(candidate)
             # Check one level deeper
             for sub in sorted(candidate.iterdir()):
-                if sub.is_dir() and (any(sub.glob("*.mkv")) or any(sub.glob("*.avi"))):
+                if _safe_is_dir(sub) and (any(sub.glob("*.mkv")) or any(sub.glob("*.avi"))):
                     return str(sub)
             return str(candidate)
+        except OSError:
+            continue
     return str(REPO_ROOT / "data" / "input")
 
 
@@ -46,19 +59,27 @@ def discover_dataset_folders() -> list[Path]:
         REPO_ROOT.parent / "MS-LSCI" / "Allfile" / "video_data",
     ]
     for root in search_roots:
-        if not root.is_dir():
+        if not _safe_is_dir(root):
             continue
-        if any(root.glob("*.mkv")) or any(root.glob("*.avi")):
-            found.append(root)
-        for sub in sorted(root.iterdir()):
-            if sub.is_dir() and (any(sub.glob("*.mkv")) or any(sub.glob("*.avi"))):
-                found.append(sub)
+        try:
+            if any(root.glob("*.mkv")) or any(root.glob("*.avi")):
+                found.append(root)
+            for sub in sorted(root.iterdir()):
+                if _safe_is_dir(sub) and (any(sub.glob("*.mkv")) or any(sub.glob("*.avi"))):
+                    found.append(sub)
+        except OSError:
+            continue
     return found
 
 
 def load_app_config(config_path: Path | None = None) -> AppConfig:
-    """Load AppConfig from Recording_camera/config.yaml with safe fallbacks."""
-    path = config_path or DEFAULT_CONFIG_PATH
+    """Load AppConfig from dashboard/config.yaml (read-only fallback to legacy config)."""
+    if config_path is not None:
+        path = config_path
+    elif DEFAULT_CONFIG_PATH.is_file():
+        path = DEFAULT_CONFIG_PATH
+    else:
+        path = LEGACY_CONFIG_PATH
     cfg = AppConfig(default_dataset_dir=discover_default_dataset_dir())
 
     if not path.is_file():
@@ -130,12 +151,13 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
 
 
 def save_app_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
-    """Merge updated camera/arduino/acquisition settings back into config.yaml."""
+    """Save updated settings inside dashboard/config.yaml without touching outside folders."""
     path = config_path or DEFAULT_CONFIG_PATH
     raw: dict[str, Any] = {}
-    if path.is_file():
+    seed_path = path if path.is_file() else (LEGACY_CONFIG_PATH if config_path is None and LEGACY_CONFIG_PATH.is_file() else None)
+    if seed_path is not None:
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            raw = yaml.safe_load(seed_path.read_text(encoding="utf-8")) or {}
         except Exception:
             raw = {}
 
