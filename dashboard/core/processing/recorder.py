@@ -127,7 +127,11 @@ def transcode_raw_session(
             manifest = {}
 
     codec = str(manifest.get("codec", "FFV1"))
-    fps_per_channel = max(1.0, float(manifest.get("fps_per_channel", 30.0)))
+    measured_fps = manifest.get("measured_fps_per_channel")
+    if measured_fps is not None and float(measured_fps) >= 1.0:
+        fps_per_channel = float(measured_fps)
+    else:
+        fps_per_channel = max(1.0, float(manifest.get("fps_per_channel", 30.0)))
     total_size = raw_path.stat().st_size
     if total_size == 0:
         if delete_raw_on_success:
@@ -274,6 +278,8 @@ class SessionRecorder:
 
         self._start_dt: Optional[datetime] = None
         self._first_pkt_ts: Optional[float] = None
+        self._ch_ts_bounds: dict[int, list] = {}
+        self._non_uint8_shift: Optional[int] = None
         self._manifest: dict = {}
         self._manifest_dirty: bool = False
         self._channels_seen: dict[int, int] = {}
@@ -367,6 +373,14 @@ class SessionRecorder:
                 self._pulse_file = None
                 self._pulse_writer = None
 
+        ch_fps_vals: list[float] = []
+        for _cid, (t_first, t_last, cnt) in self._ch_ts_bounds.items():
+            dt_ch = float(t_last) - float(t_first)
+            if cnt >= 4 and dt_ch >= 0.2:
+                ch_fps_vals.append(float(cnt - 1) / dt_ch)
+        if ch_fps_vals:
+            measured_fps = float(np.clip(float(np.median(ch_fps_vals)), 1.0, 240.0))
+            self._manifest["measured_fps_per_channel"] = round(measured_fps, 3)
         self._manifest["status"] = "spooled"
         self._manifest["total_frames"] = int(self.written_frames)
         self._manifest["dropped_frames"] = int(self.dropped_frames)
@@ -421,6 +435,8 @@ class SessionRecorder:
 
         self._start_dt = datetime.now()
         self._first_pkt_ts = None
+        self._ch_ts_bounds = {}
+        self._non_uint8_shift = None
         self._channels_seen = {}
         self._manifest = {
             "version": 1,
@@ -524,18 +540,37 @@ class SessionRecorder:
                     if img.ndim == 3:
                         img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                     if img.dtype != np.uint8:
-                        img = cv2.normalize(img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+                        if img.dtype == np.uint16:
+                            if self._non_uint8_shift is None:
+                                max_v = int(img.max()) if img.size else 255
+                                if max_v <= 1023:
+                                    self._non_uint8_shift = 2
+                                elif max_v <= 4095:
+                                    self._non_uint8_shift = 4
+                                else:
+                                    self._non_uint8_shift = 8
+                            img = np.right_shift(img, self._non_uint8_shift).astype(np.uint8)
+                        else:
+                            img = np.clip(img, 0, 255).astype(np.uint8)
                     if not img.flags["C_CONTIGUOUS"]:
                         img = np.ascontiguousarray(img)
 
                     h, w = img.shape[:2]
                     nbytes = h * w
+                    pkt_ts = float(pkt.timestamp)
 
                     if self._first_pkt_ts is None:
-                        self._first_pkt_ts = float(pkt.timestamp)
+                        self._first_pkt_ts = pkt_ts
                         self._manifest["width"] = int(w)
                         self._manifest["height"] = int(h)
                         self._manifest_dirty = True
+
+                    bounds = self._ch_ts_bounds.get(pkt.channel_id)
+                    if bounds is None:
+                        self._ch_ts_bounds[pkt.channel_id] = [pkt_ts, pkt_ts, 1]
+                    else:
+                        bounds[1] = pkt_ts
+                        bounds[2] += 1
 
                     if pkt.channel_id not in self._channels_seen:
                         self._channels_seen[pkt.channel_id] = int(pkt.wavelength_nm)

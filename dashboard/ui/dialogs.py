@@ -289,7 +289,9 @@ class SystemSettingsDialog(QDialog):
         self.trigger_combo = QComboBox()
         self.trigger_combo.addItems(["Hardware (Arduino 120 Hz)", "Software (Free Run)"])
         self.trigger_combo.setCurrentText(cfg.camera.trigger_mode)
+        self.trigger_combo.currentTextChanged.connect(lambda _: self._update_exp_hint(self.exp_spin.value()))
         form.addRow("Trigger Mode:", self.trigger_combo)
+        self._update_exp_hint(self.exp_spin.value())
 
         port_row = QHBoxLayout()
         self.com_combo = QComboBox()
@@ -340,14 +342,26 @@ class SystemSettingsDialog(QDialog):
     def _update_exp_hint(self, val: int) -> None:
         ms = val / 1000.0
         target_fps = int(self.fps_spin.value()) if hasattr(self, "fps_spin") else int(self._cfg.acquisition.target_fps)
+        is_hw = (
+            "Hardware" in self.trigger_combo.currentText()
+            if hasattr(self, "trigger_combo")
+            else "Hardware" in str(self._cfg.camera.trigger_mode)
+        )
         period_us, safe_us = max_safe_exposure_us(target_fps)
+        if is_hw:
+            safe_us = min(safe_us, 7000)
         safe_ms = safe_us / 1000.0
         if val <= safe_us:
-            note = f"เหมาะกับ {target_fps} Hz (≤ {safe_us:,} µs / {safe_ms:.2f} ms, คาบ {period_us:,} µs)"
+            hw_tag = " · เลเซอร์ 120 Hz ดับที่ 7.5 ms" if is_hw else ""
+            note = f"เหมาะกับ {target_fps} Hz (≤ {safe_us:,} µs / {safe_ms:.2f} ms{hw_tag})"
             col = COLORS["text_muted"]
         else:
-            note = f"เกิน {safe_us:,} µs — อาจทำให้ FPS ต่ำกว่า {target_fps} Hz (คาบ {period_us:,} µs)"
-            col = COLORS["alarm_med"]
+            if is_hw and val > 7000:
+                note = "เกิน 7,000 µs — เลเซอร์ 120 Hz จะดับที่ 7.50 ms ก่อนชัตเตอร์ปิดและอาจหลุดซิงก์"
+                col = COLORS["alarm_high"]
+            else:
+                note = f"เกิน {safe_us:,} µs — อาจทำให้ FPS ต่ำกว่า {target_fps} Hz (คาบ {period_us:,} µs)"
+                col = COLORS["alarm_med"]
         self.exp_hint.setText(f"= {ms:.2f} ms — {note}")
         self.exp_hint.setStyleSheet(f"color: {col}; font-size: 11.5px;")
 

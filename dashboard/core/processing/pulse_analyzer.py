@@ -278,6 +278,7 @@ def run_pulse_analysis(
     bp_high: float = 5.0,
     baseline_order: int = 4,
     max_frames: int = 900,
+    trim_start_s: float = 5.0,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> PulseAnalysisResult:
@@ -300,6 +301,19 @@ def run_pulse_analysis(
 
     duration_s = float(t_sig[-1]) if len(t_sig) > 1 else len(raw_sig) / fs_sig
     raw_cppg, t_cppg, fs_cppg, used_synth = load_or_synthesize_cppg(pulse_csv_path, duration_s)
+
+    # Optionally trim initial transient (e.g. first 5 s as in team SPG/NIR-iPPG pipeline)
+    # Only apply when clip is long enough (> trim_start_s + 5.0 s) so short recordings stay intact.
+    if trim_start_s > 0.0 and len(t_sig) > 32 and (float(t_sig[-1]) - float(t_sig[0])) > (trim_start_s + 5.0):
+        mask_s = t_sig >= float(trim_start_s)
+        if int(np.sum(mask_s)) >= 32:
+            raw_sig = raw_sig[mask_s]
+            t_sig = t_sig[mask_s] - t_sig[mask_s][0]
+        if len(t_cppg) > 32 and (float(t_cppg[-1]) - float(t_cppg[0])) > (trim_start_s + 5.0):
+            mask_c = t_cppg >= float(trim_start_s)
+            if int(np.sum(mask_c)) >= 32:
+                raw_cppg = raw_cppg[mask_c]
+                t_cppg = t_cppg[mask_c] - t_cppg[mask_c][0]
 
     cppg_filt = _z_norm(_bandpass(detrend(raw_cppg), fs_cppg, bp_low, bp_high, order=2))
     freqs_c, mag_c = _compute_fft(cppg_filt, fs_cppg)

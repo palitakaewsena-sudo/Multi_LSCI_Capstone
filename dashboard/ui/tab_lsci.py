@@ -145,9 +145,9 @@ class LsciTab(QWidget):
 
         bar.addWidget(QLabel("จำนวนเฟรม:"))
         self.frames_spin = QSpinBox()
-        self.frames_spin.setRange(20, 1200)
+        self.frames_spin.setRange(20, 1800)
         self.frames_spin.setSingleStep(30)
-        self.frames_spin.setValue(180)
+        self.frames_spin.setValue(300)
         bar.addWidget(self.frames_spin)
 
         self.fpn_chk = QCheckBox("แก้ FPN (Dark Frame)")
@@ -199,9 +199,16 @@ class LsciTab(QWidget):
 
         sub_bar.addWidget(QLabel("คู่เปรียบเทียบความลึก:"))
         self.diff_combo = QComboBox()
-        self.diff_combo.setMinimumWidth(165)
+        self.diff_combo.setMinimumWidth(145)
         self.diff_combo.currentIndexChanged.connect(self._render_diff_map)
         sub_bar.addWidget(self.diff_combo)
+
+        self.diff_mode_combo = QComboBox()
+        self.diff_mode_combo.addItem("สูตร ΔBFI (ปรับสเกล)", "bfi")
+        self.diff_mode_combo.addItem("สูตร ΔK ดิบ (สูตรทีม)", "k")
+        self.diff_mode_combo.setToolTip("สลับสูตรเปรียบเทียบความลึกระหว่าง ΔBFI แบบปรับสเกล กับ ΔK ดิบตามสคริปต์ของทีม")
+        self.diff_mode_combo.currentIndexChanged.connect(self._render_diff_map)
+        sub_bar.addWidget(self.diff_mode_combo)
 
         self.summary_lbl = QLabel("เลือกชุดข้อมูลแล้วกด 'คำนวณ 2D LSCI'")
         self.summary_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -440,16 +447,23 @@ class LsciTab(QWidget):
         self.cb_bfi.setLevels((0.0, vmax))
         self.p_bfi.autoRange(padding=0.01)
 
+    def _active_diff_dict(self) -> tuple[dict[str, np.ndarray], str]:
+        if self._batch is None:
+            return {}, "ΔBFI"
+        use_k = self.diff_mode_combo.currentData() == "k" and bool(self._batch.diff_maps_k)
+        return (self._batch.diff_maps_k, "ΔK") if use_k else (self._batch.diff_maps, "ΔBFI")
+
     def _render_diff_map(self) -> None:
         if self._batch is None:
             return
         pair_name = self.diff_combo.currentData()
-        if not pair_name or pair_name not in self._batch.diff_maps:
+        diff_src, metric_tag = self._active_diff_dict()
+        if not pair_name or pair_name not in diff_src:
             self.img_diff.clear()
             self.p_diff.setTitle("Wavelength Differencing (ต้องมีคู่ 520 / 787 / 1064 nm)")
             return
 
-        dmap = self._batch.diff_maps[pair_name]
+        dmap = diff_src[pair_name]
         lim = float(np.nanpercentile(np.abs(dmap), 98)) or 1.0
         try:
             self.cb_diff.setColorMap(pg.colormap.get("coolwarm", source="matplotlib"))
@@ -458,7 +472,8 @@ class LsciTab(QWidget):
             if lut is None:
                 lut = _get_lut("plasma")
             self.img_diff.setLookupTable(lut)
-        self.p_diff.setTitle(f"Wavelength Differencing: {pair_name}")
+        self.cb_diff.axis.setLabel(metric_tag)
+        self.p_diff.setTitle(f"Wavelength Differencing ({metric_tag}): {pair_name}")
         self.img_diff.setImage(dmap, autoLevels=False, levels=(-lim, lim))
         self.cb_diff.setLevels((-lim, lim))
         self.p_diff.autoRange(padding=0.01)
@@ -505,10 +520,11 @@ class LsciTab(QWidget):
                     bfi_v = float(res.bfi_map[y, x])
                     diff_txt = ""
                     pair_name = self.diff_combo.currentData()
-                    if pair_name and pair_name in self._batch.diff_maps:
-                        dm = self._batch.diff_maps[pair_name]
+                    diff_src, metric_tag = self._active_diff_dict()
+                    if pair_name and pair_name in diff_src:
+                        dm = diff_src[pair_name]
                         if y < dm.shape[0] and x < dm.shape[1]:
-                            diff_txt = f"  ·  ΔBFI: {float(dm[y, x]):+.3f}"
+                            diff_txt = f"  ·  {metric_tag}: {float(dm[y, x]):+.3f}"
                     self.status_message.emit(
                         f"พิกัด ({x}, {y})  ·  Mean: {mean_v:.1f}  ·  K: {k_v:.3f}  ·  BFI: {bfi_v:.1f}{diff_txt}"
                     )

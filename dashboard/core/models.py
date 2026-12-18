@@ -29,7 +29,7 @@ class CameraSettings:
     expected_model: str = "CS135MUN"
     serial_number: Optional[str] = None
     exposure_time_us: int = 6000
-    gain: int = 20
+    gain: int = 0
     bin_x: int = 1
     bin_y: int = 1
     roi_x: int = 0
@@ -189,7 +189,8 @@ class LsciChannelResult:
 class LsciBatchResult:
     dataset_dir: Path
     channels: dict[int, LsciChannelResult]
-    diff_maps: dict[str, np.ndarray]  # e.g. "787nm - 520nm" -> 2D diff array
+    diff_maps: dict[str, np.ndarray]  # Normalized BFI diff: "787nm - 520nm" -> 2D array
+    diff_maps_k: dict[str, np.ndarray] = field(default_factory=dict)  # Team raw K diff (K_deep - K_shallow)
 
 
 def max_safe_exposure_us(target_fps: int) -> tuple[int, int]:

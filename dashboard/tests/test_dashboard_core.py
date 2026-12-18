@@ -986,6 +986,231 @@ class TestHardwareFrameSyncTrack2(unittest.TestCase):
             self.assertEqual(saved["skipped_pre_ch0_frames"], 2)
             self.assertEqual(saved["dropped_camera_frames"], 1)
 
+    def test_hardware_check_bench_report_pass_and_warn(self):
+        """Verify dashboard/hardware_check.py audits FPS, sync stats, and per-channel light levels."""
+        import struct
+        import time
+        from dashboard.core.sources.arduino_sync import ArduinoSyncClient, parse_arduino_packets
+        from dashboard.hardware_check import run_hardware_check
+
+        ard_box = [None]
+
+        class _MockFrame:
+            def __init__(self, img, fc, ts_ns):
+                self.image_buffer = img
+                self.frame_count = fc
+                self.time_stamp_relative_ns_or_null = ts_ns
+
+        class _MockCam:
+            def __init__(self, dark_ch3=False):
+                self.model = "CS135MUN"
+                self.bit_depth = 10
+                self.usb_port_type = 2
+                self.sensor_width_pixels = 1280
+                self.sensor_height_pixels = 1024
+                self.exposure_time_us = 6000
+                self.gain = 0
+                self.image_poll_timeout_ms = 250
+                self.frames_per_trigger_zero_for_unlimited = 1
+                self.dark_ch3 = dark_ch3
+                self._fc = 0
+                self._t0 = time.perf_counter_ns()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def arm(self, _n):
+                pass
+
+            def disarm(self):
+                pass
+
+            def issue_software_trigger(self):
+                pass
+
+            def get_pending_frame_or_null(self):
+                time.sleep(0.004)
+                self._fc += 1
+                ch = (self._fc - 1) % 4
+                ard = ard_box[0]
+                if ard is not None:
+                    pkt_b = bytearray(struct.pack(">BBHBBBB", 0xAA, 0x55, self._fc & 0xFFFF, ch, 115, 72, 98))
+                    pkts = parse_arduino_packets(pkt_b)
+                    if pkts:
+                        ard.push_packets_for_test(pkts)
+                val = 8 if (self.dark_ch3 and ch == 3) else 400  # 10-bit: 8>>2=2 (dark), 400>>2=100 (normal)
+                img = np.full((64, 64), val, dtype=np.uint16)
+                return _MockFrame(img, self._fc, time.perf_counter_ns() - self._t0)
+
+        def _make_sdk(dark_ch3=False):
+            class _SDK:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def discover_available_cameras(self):
+                    return ["34221"]
+
+                def open_camera(self, _serial):
+                    return _MockCam(dark_ch3=dark_ch3)
+
+            return _SDK
+
+        def _make_ard(**kw):
+            c = ArduinoSyncClient(**kw)
+            c.connect = lambda stop_event=None: (ard_box.__setitem__(0, c) or "COM_MOCK")
+            c.send_camera_status = lambda ok: None
+            c.start_triggering = lambda: None
+            c.stop_triggering = lambda: None
+            c.close = lambda: None
+            return c
+
+        rep_ok = run_hardware_check(
+            port="COM_MOCK",
+            exposure_us=6000,
+            gain=0,
+            roi_w=64,
+            roi_h=64,
+            duration_s=0.6,
+            sdk_factory=_make_sdk(dark_ch3=False),
+            arduino_factory=_make_ard,
+        )
+        self.assertEqual(
+            rep_ok.overall_status,
+            "PASS",
+            f"errs={rep_ok.errors}, frames={rep_ok.total_frames}, sync={rep_ok.sync_stats}, ch={[(k, v.frames, v.mean_intensity) for k, v in rep_ok.channels.items()]}",
+        )
+        self.assertGreater(rep_ok.total_frames, 40)
+        self.assertEqual(rep_ok.sync_stats.get("dropped_camera_frames", 0), 0)
+        self.assertGreater(rep_ok.sync_stats.get("sync_matched_frames", 0), 40)
+        self.assertGreater(rep_ok.pulse_samples, 0)
+        for ch_id in range(4):
+            self.assertGreater(rep_ok.channels[ch_id].frames, 5)
+            self.assertEqual(rep_ok.channels[ch_id].status_text(), "ปกติ (พร้อมวัด)")
+
+        rep_warn = run_hardware_check(
+            port="COM_MOCK",
+            exposure_us=6000,
+            gain=0,
+            roi_w=64,
+            roi_h=64,
+            duration_s=0.5,
+            sdk_factory=_make_sdk(dark_ch3=True),
+            arduino_factory=_make_ard,
+        )
+        self.assertEqual(rep_warn.overall_status, "WARN")
+        self.assertIn("มืดมาก", rep_warn.channels[3].status_text())
+
+    def test_preproduction_fixes_measured_fps_fixed_bitshift_config_and_diff_k(self):
+        """Verify measured FPS in manifest/.mkv, deterministic uint16 shift, gain clamp, raw K diff, and 5s trim."""
+        import json
+        from dashboard.config_manager import load_app_config
+        from dashboard.core.models import ChannelConfig
+        from dashboard.core.processing.lsci_mapper import run_lsci_dataset_analysis
+        from dashboard.core.processing.pulse_analyzer import run_pulse_analysis
+        from dashboard.core.processing.recorder import SessionRecorder, transcode_raw_session
+
+        # 1. Config gain is clamped into 0..3 and dashboard/config.yaml loads cleanly
+        cfg = load_app_config()
+        self.assertGreaterEqual(cfg.camera.gain, 0)
+        self.assertLessEqual(cfg.camera.gain, 3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 2. Recorder: uint16 10-bit frames keep linear brightness ratio (no per-frame NORM_MINMAX)
+            #    and measured_fps_per_channel (~25 fps/ch) overrides configured 30 fps/ch.
+            rec = SessionRecorder(output_dir=tmp, codec="FFV1", fps_per_channel=30.0)
+            sdir = rec.start(session_name="preprod_test", frame_shape=(32, 32), align_to_ch0=True)
+            rng = np.random.default_rng(7)
+            dt_total = 1.0 / 100.0  # 100 Hz total -> 25 fps per channel
+            for i in range(80):
+                ch = i % 4
+                wl = [786, 520, 787, 1064][ch]
+                # CH0 brighter (~600 in 10-bit -> ~150 in 8-bit), CH1 dimmer (~200 -> ~50)
+                base_val = 600 if ch == 0 else (200 if ch == 1 else 400)
+                noise = rng.integers(-16, 17, size=(32, 32), dtype=np.int32)
+                img10 = np.clip(base_val + noise, 0, 1023).astype(np.uint16)
+                rec.write_frame(
+                    FramePacket(
+                        frame_id=i,
+                        timestamp=i * dt_total,
+                        channel_id=ch,
+                        wavelength_nm=wl,
+                        image=img10,
+                    )
+                )
+            rec.stop()
+
+            manifest = json.loads((sdir / "raw_manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("measured_fps_per_channel", manifest)
+            self.assertAlmostEqual(float(manifest["measured_fps_per_channel"]), 25.0, delta=1.5)
+
+            outputs = transcode_raw_session(sdir, delete_raw_on_success=True)
+            self.assertEqual(len(outputs), 4)
+
+            # Verify CH0 vs CH1 brightness ratio preserved (not stretched to 0..255 per frame)
+            cap0 = cv2.VideoCapture(str(outputs[0]))
+            fps0 = float(cap0.get(cv2.CAP_PROP_FPS))
+            ok0, f0 = cap0.read()
+            cap0.release()
+            cap1 = cv2.VideoCapture(str(outputs[1]))
+            ok1, f1 = cap1.read()
+            cap1.release()
+            self.assertTrue(ok0 and ok1)
+            self.assertAlmostEqual(fps0, 25.0, delta=1.5)
+            mean0 = float(np.mean(cv2.cvtColor(f0, cv2.COLOR_BGR2GRAY) if f0.ndim == 3 else f0))
+            mean1 = float(np.mean(cv2.cvtColor(f1, cv2.COLOR_BGR2GRAY) if f1.ndim == 3 else f1))
+            self.assertGreater(mean0, 120.0)
+            self.assertLess(mean1, 75.0)
+
+            # 3. LSCI mapper produces both normalized BFI diff_maps and team raw K diff_maps_k
+            batch = run_lsci_dataset_analysis(
+                dataset_dir=sdir,
+                channels_cfg=[
+                    ChannelConfig(0, 786),
+                    ChannelConfig(1, 520),
+                    ChannelConfig(2, 787),
+                    ChannelConfig(3, 1064),
+                ],
+                max_frames=20,
+                apply_fpn=False,
+            )
+            self.assertIn("787nm - 520nm", batch.diff_maps)
+            self.assertIn("787nm - 520nm", batch.diff_maps_k)
+            self.assertEqual(batch.diff_maps["787nm - 520nm"].shape, batch.diff_maps_k["787nm - 520nm"].shape)
+
+            # 4. Pulse analyzer trims first 5s on a 15s clip (450 frames @ 30 fps)
+            v_long = tmp / "long_clip.avi"
+            vw = cv2.VideoWriter(str(v_long), cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (32, 32), isColor=False)
+            for k in range(450):
+                val = int(120 + 15 * np.sin(2.0 * np.pi * 1.2 * (k / 30.0)))
+                vw.write(np.full((32, 32), val, dtype=np.uint8))
+            vw.release()
+            res_trim = run_pulse_analysis(
+                video_path=v_long,
+                modality="iPPG",
+                mode="Baseline",
+                bp_low=0.7,
+                bp_high=3.0,
+                max_frames=450,
+                trim_start_s=5.0,
+            )
+            res_full = run_pulse_analysis(
+                video_path=v_long,
+                modality="iPPG",
+                mode="Baseline",
+                bp_low=0.7,
+                bp_high=3.0,
+                max_frames=450,
+                trim_start_s=0.0,
+            )
+            self.assertLess(len(res_trim.t_sig), len(res_full.t_sig) - 100)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,6 +59,7 @@ class _PulseWorker(QThread):
         bp_high: float,
         max_frames: int,
         roi: Optional[tuple[int, int, int, int]] = None,
+        trim_start_s: float = 5.0,
     ):
         super().__init__()
         self.video_path = video_path
@@ -70,6 +71,7 @@ class _PulseWorker(QThread):
         self.bp_high = bp_high
         self.max_frames = max_frames
         self.roi = roi
+        self.trim_start_s = float(trim_start_s)
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -87,6 +89,7 @@ class _PulseWorker(QThread):
                 bp_low=self.bp_low,
                 bp_high=self.bp_high,
                 max_frames=self.max_frames,
+                trim_start_s=self.trim_start_s,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
                 cancel_event=self._cancel_event,
             )
@@ -181,7 +184,13 @@ class PulseTab(QWidget):
         bar1.addWidget(QLabel("โหมดกรอง:"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["SQI Advanced", "Baseline"])
+        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
         bar1.addWidget(self.mode_combo)
+
+        self.trim_start_chk = QCheckBox("ตัดช่วงต้น 5 วิ")
+        self.trim_start_chk.setChecked(True)
+        self.trim_start_chk.setToolTip("ตัด 5 วินาทีแรกทิ้งตามสูตรทีมเพื่อกันคลื่นกระชากตอนเริ่มอัด (ใช้เมื่อคลิปยาวเกิน 10 วิ)")
+        bar1.addWidget(self.trim_start_chk)
 
         bar1.addStretch(1)
         tb_lay.addLayout(bar1)
@@ -210,7 +219,7 @@ class PulseTab(QWidget):
         self.frames_spin = QSpinBox()
         self.frames_spin.setRange(60, 3600)
         self.frames_spin.setSingleStep(60)
-        self.frames_spin.setValue(450)
+        self.frames_spin.setValue(900)
         bar2.addWidget(self.frames_spin)
 
         self.use_roi_chk = QCheckBox("ใช้ ROI จากหน้าบันทึก")
@@ -385,6 +394,14 @@ class PulseTab(QWidget):
         csv_txt = "พบ pulse_data.csv (ใช้ cPPG จริง)" if pulse_csv else "ไม่พบ pulse_data.csv (ใช้ cPPG จำลองอ้างอิง)"
         self.info_lbl.setText(csv_txt)
 
+    def _on_mode_changed(self, mode_text: str) -> None:
+        if mode_text == "Baseline":
+            self.bp_low_spin.setValue(0.7)
+            self.bp_high_spin.setValue(3.0)
+        else:
+            self.bp_low_spin.setValue(0.5)
+            self.bp_high_spin.setValue(5.0)
+
     def run_analysis(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
@@ -419,6 +436,7 @@ class PulseTab(QWidget):
             bp_high=self.bp_high_spin.value(),
             max_frames=self.frames_spin.value(),
             roi=chosen_roi,
+            trim_start_s=5.0 if self.trim_start_chk.isChecked() else 0.0,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_result.connect(self._on_finished)

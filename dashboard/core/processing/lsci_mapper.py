@@ -155,10 +155,11 @@ def run_lsci_dataset_analysis(
     if progress_cb:
         progress_cb(90, "Computing wavelength differencing maps...")
 
-    # Wavelength differencing on normalized BFI (deep - shallow)
+    # Wavelength differencing: normalized BFI (deep - shallow) + team raw K (K_deep - K_shallow)
     wl_to_res: dict[int, LsciChannelResult] = {r.wavelength_nm: r for r in results.values()}
     pairs = differencing_pairs or [(520, 787), (520, 1064), (787, 1064)]
     diff_maps: dict[str, np.ndarray] = {}
+    diff_maps_k: dict[str, np.ndarray] = {}
 
     for wl_shallow, wl_deep in pairs:
         if wl_shallow in wl_to_res and wl_deep in wl_to_res:
@@ -171,12 +172,19 @@ def run_lsci_dataset_analysis(
             # Robust normalization before subtraction so depths are comparable
             s_norm = s_bfi / (np.nanpercentile(s_bfi, 95) + 1e-6)
             d_norm = d_bfi / (np.nanpercentile(d_bfi, 95) + 1e-6)
-            diff_maps[f"{wl_deep}nm - {wl_shallow}nm"] = (d_norm - s_norm).astype(np.float32)
+            pair_key = f"{wl_deep}nm - {wl_shallow}nm"
+            diff_maps[pair_key] = (d_norm - s_norm).astype(np.float32)
+            diff_maps_k[pair_key] = (r_d.k_map[:h, :w] - r_s.k_map[:h, :w]).astype(np.float32)
 
     if progress_cb:
         progress_cb(100, "LSCI analysis complete.")
 
-    return LsciBatchResult(dataset_dir=folder, channels=results, diff_maps=diff_maps)
+    return LsciBatchResult(
+        dataset_dir=folder,
+        channels=results,
+        diff_maps=diff_maps,
+        diff_maps_k=diff_maps_k,
+    )
 
 
 def export_lsci_results(

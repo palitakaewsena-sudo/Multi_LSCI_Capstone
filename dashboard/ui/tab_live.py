@@ -717,7 +717,21 @@ class LiveTab(QWidget):
             self._update_start_button_state()
             self.status_message.emit(f"บันทึกข้อมูลคนไข้: {self.patient.full_name}")
 
+    def _camera_optical_signature(self) -> tuple[int, int, int, int, int, int, int, int]:
+        c = self.cfg.camera
+        return (
+            int(c.exposure_time_us),
+            int(c.gain),
+            int(c.bin_x),
+            int(c.bin_y),
+            int(c.roi_x),
+            int(c.roi_y),
+            int(c.roi_w),
+            int(c.roi_h),
+        )
+
     def _open_settings_dialog(self) -> None:
+        self._prev_optical_sig = self._camera_optical_signature()
         dlg = SystemSettingsDialog(self.cfg, fpn_enabled=self.engine.fpn_enabled, parent=self)
         dlg.live_applied.connect(self._apply_updated_settings)
         if dlg.exec():
@@ -725,7 +739,16 @@ class LiveTab(QWidget):
             self._apply_updated_settings(cfg, fpn_en, save_disk=True)
 
     def _apply_updated_settings(self, cfg: AppConfig, fpn_en: bool, save_disk: bool = False) -> None:
+        prev_sig = getattr(self, "_prev_optical_sig", self._camera_optical_signature())
         self.cfg = cfg
+        new_sig = self._camera_optical_signature()
+        self._prev_optical_sig = new_sig
+        dark_cleared = False
+        if new_sig != prev_sig and self.engine.dark_maps:
+            self.engine.dark_maps.clear()
+            self.dark_btn.setText("Dark Frame")
+            self.dark_btn.setToolTip("ค่ากล้องเปลี่ยนแล้ว — กรุณาเก็บ Dark Frame ใหม่ก่อนบันทึก")
+            dark_cleared = True
         self.engine.fpn_enabled = fpn_en
         self.recorder.codec = self.cfg.acquisition.video_codec
         self.recorder.fps_per_channel = max(
@@ -733,12 +756,13 @@ class LiveTab(QWidget):
         )
         if self._source is not None:
             self._source.apply_camera_settings(self.cfg.camera)
+        dark_note = " (ล้าง Dark Frame เดิมแล้ว — ควรเก็บใหม่)" if dark_cleared else ""
         if save_disk:
             save_app_config(self.cfg)
-            self.status_message.emit("บันทึกการตั้งค่าลง config.yaml แล้ว")
+            self.status_message.emit(f"บันทึกการตั้งค่าลง config.yaml แล้ว{dark_note}")
         else:
             self.status_message.emit(
-                f"ปรับใช้ค่าสดแล้ว (Exp={self.cfg.camera.exposure_time_us} µs, Gain={self.cfg.camera.gain})"
+                f"ปรับใช้ค่าสดแล้ว (Exp={self.cfg.camera.exposure_time_us} µs, Gain={self.cfg.camera.gain}){dark_note}"
             )
         self._update_sidebar_text()
         self._check_timing_alarm()
@@ -1216,6 +1240,14 @@ class LiveTab(QWidget):
 
         m = self._last_metrics
         warnings: list[str] = []
+        if (
+            isinstance(self._source, ThorlabsArduinoSource)
+            and "Hardware" in str(self.cfg.camera.trigger_mode)
+            and int(self.cfg.camera.exposure_time_us) > 7000
+        ):
+            warnings.append(
+                f"• Exposure ({self.cfg.camera.exposure_time_us:,} µs) เกิน 7,000 µs — เลเซอร์ 120 Hz ดับที่ 7.5 ms อาจทำให้ภาพมืดหรือหลุดซิงก์"
+            )
         if m is not None and not m.is_hand_stable:
             warnings.append("• มือยังไม่นิ่ง กราฟยังแกว่งอยู่")
         if m is not None and not m.is_exposure_ok:
