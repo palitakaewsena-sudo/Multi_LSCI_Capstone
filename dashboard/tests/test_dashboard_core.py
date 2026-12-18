@@ -815,5 +815,177 @@ class TestChaosAndSurvivalHardening(unittest.TestCase):
                 self.assertEqual(total, 20)
 
 
+class TestHardwareFrameSyncTrack2(unittest.TestCase):
+    """Track 2: Deterministic hardware frame_count <-> Arduino frame_id_16 sync & CH0 alignment."""
+
+    def test_arduino_frame_id_16_lookup_and_wraparound(self):
+        from dashboard.core.sources.arduino_sync import ArduinoPacket, ArduinoSyncClient
+
+        client = ArduinoSyncClient()
+        # Inject packets spanning 16-bit wrap-around: 65534, 0, 1, 2 (65535 missing)
+        pkts = [
+            ArduinoPacket(frame_id_16=65534, channel_id=1, ir=10, hr=70, spo2=98, timestamp=1.0),
+            ArduinoPacket(frame_id_16=0, channel_id=3, ir=12, hr=71, spo2=98, timestamp=1.01),
+            ArduinoPacket(frame_id_16=1, channel_id=0, ir=13, hr=72, spo2=99, timestamp=1.02),
+            ArduinoPacket(frame_id_16=2, channel_id=1, ir=14, hr=73, spo2=99, timestamp=1.03),
+        ]
+        client.push_packets_for_test(pkts)
+
+        # Missing frame 65535 must return None WITHOUT consuming 0, 1, or 2
+        self.assertIsNone(client.pop_packet_by_frame_id(65535))
+
+        p0 = client.pop_packet_by_frame_id(0)
+        self.assertIsNotNone(p0)
+        self.assertEqual(p0.channel_id, 3)
+
+        # Popping 1 succeeds and evicts stale older entry 65534 across wrap-around
+        p1 = client.pop_packet_by_frame_id(1)
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1.channel_id, 0)
+        self.assertIsNone(client.pop_packet_by_frame_id(65534))
+
+        p2 = client.pop_packet_by_frame_id(2)
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2.channel_id, 1)
+
+    def test_thorlabs_midstream_camera_drop_and_missing_arduino_packet_zero_channel_swap(self):
+        import time as _time
+        from PySide6.QtCore import QCoreApplication
+        from dashboard.core.models import ArduinoSettings, CameraSettings, ChannelConfig
+        from dashboard.core.sources.arduino_sync import ArduinoPacket, ArduinoSyncClient
+        from dashboard.core.sources.thorlabs_camera import ThorlabsArduinoSource
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+
+        class _FakeFrame:
+            def __init__(self, fc: int, ts_ns: int):
+                self.frame_count = fc
+                self.time_stamp_relative_ns_or_null = ts_ns
+                self.image_buffer = np.full((32, 32), fc * 10, dtype=np.uint8)
+
+        # Camera delivers frames 1, 2, 3, [4 DROPPED], 5, 6, 7
+        cam_frames = [
+            _FakeFrame(1, 1_000_000_000),
+            _FakeFrame(2, 1_004_166_667),
+            _FakeFrame(3, 1_008_333_334),
+            _FakeFrame(5, 1_016_666_668),
+            _FakeFrame(6, 1_020_833_335),
+            _FakeFrame(7, 1_025_000_002),
+        ]
+
+        class _FakeCam:
+            model = "CS135MUN"
+            bit_depth = 8
+            sensor_width_pixels = 1280
+            sensor_height_pixels = 1024
+            def __init__(self):
+                self._idx = 0
+                self._armed = False
+                self._started = False
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def arm(self, _n): self._armed = True
+            def disarm(self): self._armed = False
+            def get_pending_frame_or_null(self):
+                # During pre-trigger flush return None; deliver frames after Arduino starts
+                if not self._started or self._idx >= len(cam_frames):
+                    _time.sleep(0.005)
+                    return None
+                fr = cam_frames[self._idx]
+                self._idx += 1
+                return fr
+
+        fake_cam = _FakeCam()
+
+        class _FakeSDK:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def discover_available_cameras(self): return ["34221"]
+            def open_camera(self, _sn): return fake_cam
+
+        # Arduino sends packets 1, 2, 3, 4, 5, [6 MISSING], 7
+        class _FakeArduino(ArduinoSyncClient):
+            def connect(self, stop_event=None):
+                self.connected_port = "COM_TEST"
+                return "COM_TEST"
+            def send_camera_status(self, ok): pass
+            def start_triggering(self):
+                self.flush_buffers()
+                self.push_packets_for_test([
+                    ArduinoPacket(1, 0, 100, 72, 98, 0.01),
+                    ArduinoPacket(2, 1, 101, 72, 98, 0.02),
+                    ArduinoPacket(3, 2, 102, 72, 98, 0.03),
+                    ArduinoPacket(4, 3, 103, 72, 98, 0.04),
+                    ArduinoPacket(5, 0, 104, 72, 98, 0.05),
+                    # Frame 6 serial packet intentionally missing!
+                    ArduinoPacket(7, 2, 106, 72, 98, 0.07),
+                ])
+                fake_cam._started = True
+            def close(self): pass
+
+        channels = [ChannelConfig(0, 786), ChannelConfig(1, 520), ChannelConfig(2, 787), ChannelConfig(3, 1064)]
+        src = ThorlabsArduinoSource(
+            CameraSettings(trigger_mode="Hardware (Arduino 120 Hz)"),
+            ArduinoSettings(port="COM_TEST"),
+            channels,
+            target_fps=240,
+            no_frame_timeout_s=2.0,
+            sdk_factory=_FakeSDK,
+            arduino_factory=lambda **kw: _FakeArduino(**kw),
+        )
+        received = []
+        src.set_frame_sink(received.append)
+        src.start_stream()
+
+        t0 = _time.perf_counter()
+        while len(received) < 6 and (_time.perf_counter() - t0) < 3.0:
+            app.processEvents()
+            _time.sleep(0.01)
+        src.stop_stream()
+
+        self.assertEqual(len(received), 6)
+        # Zero channel swap across both camera drop (frame 4) and missing serial packet (frame 6)!
+        got_pairs = [(p.frame_id, p.channel_id) for p in received]
+        self.assertEqual(got_pairs, [(1, 0), (2, 1), (3, 2), (5, 0), (6, 1), (7, 2)])
+        # Hardware nanosecond timestamps converted relative to first frame
+        self.assertAlmostEqual(received[0].timestamp, 0.0, places=6)
+        self.assertAlmostEqual(received[1].timestamp, 0.004166667, places=5)
+
+        stats = src.get_sync_stats()
+        self.assertEqual(stats["dropped_camera_frames"], 1)
+        self.assertEqual(stats["sync_matched_frames"], 5)
+        self.assertEqual(stats["sync_fallback_frames"], 1)
+
+    def test_recorder_align_to_ch0_and_save_sync_stats(self):
+        import json
+        from dashboard.core.processing.recorder import SessionRecorder
+
+        wls = {0: 786, 1: 520, 2: 787, 3: 1064}
+        img = np.full((32, 32), 80, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = SessionRecorder(tmp, codec="FFV1", fps_per_channel=60.0)
+            sdir = rec.start("align_ch0_test", align_to_ch0=True)
+            # Start mid-cycle: CH2, CH3 should be skipped; CH0..CH3 recorded
+            seq = [2, 3, 0, 1, 2, 3]
+            for i, ch in enumerate(seq):
+                rec.write_frame(FramePacket(i + 1, i / 240.0, ch, wls[ch], img))
+            rec.save_sync_stats({
+                "dropped_camera_frames": 1,
+                "sync_matched_frames": 5,
+                "sync_fallback_frames": 1,
+                "sync_mismatch_count": 0,
+            })
+            rec.stop()
+
+            self.assertEqual(rec.skipped_pre_ch0_frames, 2)
+            self.assertEqual(rec.written_frames, 4)
+            stats_path = sdir / "sync_stats.json"
+            self.assertTrue(stats_path.is_file())
+            saved = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["aligned_start_ch0"])
+            self.assertEqual(saved["skipped_pre_ch0_frames"], 2)
+            self.assertEqual(saved["dropped_camera_frames"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

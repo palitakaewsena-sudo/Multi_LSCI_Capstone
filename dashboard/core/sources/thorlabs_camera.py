@@ -190,6 +190,19 @@ class ThorlabsArduinoSource(FrameSource):
         self._pending_settings: Optional[CameraSettings] = None
         self._lock = threading.Lock()
         self.sync_mismatch_count: int = 0
+        self.dropped_camera_frames: int = 0
+        self.sync_matched_frames: int = 0
+        self.sync_fallback_frames: int = 0
+
+    def get_sync_stats(self) -> dict[str, int]:
+        """Return a thread-safe snapshot of hardware frame synchronization counters."""
+        with self._lock:
+            return {
+                "dropped_camera_frames": int(self.dropped_camera_frames),
+                "sync_matched_frames": int(self.sync_matched_frames),
+                "sync_fallback_frames": int(self.sync_fallback_frames),
+                "sync_mismatch_count": int(self.sync_mismatch_count),
+            }
 
     def is_running(self) -> bool:
         try:
@@ -220,7 +233,11 @@ class ThorlabsArduinoSource(FrameSource):
             return
         self._stop_event.clear()
         self._has_retired_worker = False
-        self.sync_mismatch_count = 0
+        with self._lock:
+            self.sync_mismatch_count = 0
+            self.dropped_camera_frames = 0
+            self.sync_matched_frames = 0
+            self.sync_fallback_frames = 0
         self._worker = _HardwareWorker(self)
         self._worker.start()
 
@@ -399,6 +416,12 @@ class ThorlabsArduinoSource(FrameSource):
                     camera.arm(buf_frames)
 
                     if use_hw_trigger and arduino is not None:
+                        # Flush any stale camera frames & serial bytes BEFORE Arduino starts triggering
+                        for _ in range(32):
+                            if camera.get_pending_frame_or_null() is None:
+                                break
+                        if hasattr(arduino, "flush_buffers"):
+                            arduino.flush_buffers()
                         arduino.send_camera_status(True)
                         arduino.start_triggering()
                     else:
@@ -410,6 +433,9 @@ class ThorlabsArduinoSource(FrameSource):
                     t0 = time.perf_counter()
                     last_frame_t = t0
                     frame_id = 0
+                    prev_hw_fc: Optional[int] = None
+                    first_ts_ns: Optional[int] = None
+                    last_ir, last_hr, last_spo2 = 0.0, 0.0, 0.0
                     bit_shift = max(0, int(getattr(camera, "bit_depth", 8)) - 8)
                     shift_buf: Optional[np.ndarray] = None
                     n_channels = max(len(self._channels), 1)
@@ -464,53 +490,117 @@ class ThorlabsArduinoSource(FrameSource):
                         else:
                             img8 = np.array(src_buf, dtype=np.uint8, copy=True)
 
-                        ard_pkt = arduino.pop_packet() if arduino is not None else None
+                        # Track hardware frame_count & nanosecond timestamp (verified on CS135MUN)
+                        raw_fc = getattr(frame, "frame_count", None)
+                        hw_fc = int(raw_fc) if (raw_fc is not None and int(raw_fc) > 0) else (frame_id + 1)
+                        cam_drop = 0
+                        if prev_hw_fc is not None and hw_fc > (prev_hw_fc + 1):
+                            cam_drop = hw_fc - prev_hw_fc - 1
+                            with self._lock:
+                                self.dropped_camera_frames += cam_drop
+                        prev_hw_fc = hw_fc
+
+                        raw_ts_ns = getattr(frame, "time_stamp_relative_ns_or_null", None)
+                        if raw_ts_ns is not None:
+                            ts_ns_i = int(raw_ts_ns)
+                            if first_ts_ns is None:
+                                first_ts_ns = ts_ns_i
+                            pkt_ts = max(0.0, (ts_ns_i - first_ts_ns) / 1e9)
+                        else:
+                            pkt_ts = now_t - t0
+
+                        # Deterministic channel from hardware frame_count (Arduino starts frameCounter=1 -> CH0)
+                        det_ch = (hw_fc - 1) % n_channels
+                        expected_fid16 = hw_fc & 0xFFFF
+
+                        ard_pkt = None
+                        if use_hw_trigger and arduino is not None:
+                            if hasattr(arduino, "pop_packet_by_frame_id"):
+                                ard_pkt = arduino.pop_packet_by_frame_id(expected_fid16)
+                            else:
+                                ard_pkt = arduino.pop_packet()
+                        elif arduino is not None:
+                            ard_pkt = arduino.pop_packet()
+
                         if arduino is not None and arduino.last_error and not ard_err_reported:
                             ard_err_reported = True
                             sync_alarm_active = True
                             last_sync_warn_t = now_t
                             self.sync_warning.emit(
                                 True,
-                                f"Arduino ขาดการเชื่อมต่อ ({arduino.last_error}) — ใช้ลำดับช่องสำรอง",
+                                f"Arduino ขาดการเชื่อมต่อ ({arduino.last_error}) — ใช้ลำดับช่องสำรองตาม frame_count",
                             )
 
                         if ard_pkt is not None:
+                            with self._lock:
+                                self.sync_matched_frames += 1
                             ch_id = ard_pkt.channel_id
                             ir = float(ard_pkt.ir)
                             hr = float(ard_pkt.hr)
                             spo2 = float(ard_pkt.spo2)
+                            last_ir, last_hr, last_spo2 = ir, hr, spo2
 
-                            mismatch, reason = detect_arduino_sync_gap(
-                                last_ard_fid16,
-                                ard_pkt.frame_id_16,
-                                last_ard_ch,
-                                ard_pkt.channel_id,
-                                num_channels=n_channels,
-                            )
+                            if cam_drop > 0:
+                                consecutive_good_sync = 0
+                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                    sync_alarm_active = True
+                                    last_sync_warn_t = now_t
+                                    self.sync_warning.emit(
+                                        True,
+                                        f"กล้องข้าม {cam_drop} เฟรม (frame_count={hw_fc}) — คงลำดับช่องเลเซอร์ตรงตามฮาร์ดแวร์",
+                                    )
+                            elif n_channels > 1 and int(ch_id) != det_ch:
+                                with self._lock:
+                                    self.sync_mismatch_count += 1
+                                consecutive_good_sync = 0
+                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                    sync_alarm_active = True
+                                    last_sync_warn_t = now_t
+                                    self.sync_warning.emit(
+                                        True,
+                                        f"ช่องเลเซอร์ไม่ตรง frame_count (คาด CH{det_ch} แต่ Arduino ส่ง CH{ch_id})",
+                                    )
+                            else:
+                                mismatch, reason = detect_arduino_sync_gap(
+                                    last_ard_fid16,
+                                    ard_pkt.frame_id_16,
+                                    last_ard_ch,
+                                    ard_pkt.channel_id,
+                                    num_channels=n_channels,
+                                )
+                                if mismatch and cam_drop == 0:
+                                    with self._lock:
+                                        self.sync_mismatch_count += 1
+                                    consecutive_good_sync = 0
+                                    if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                        sync_alarm_active = True
+                                        last_sync_warn_t = now_t
+                                        self.sync_warning.emit(True, reason)
+                                else:
+                                    consecutive_good_sync += 1
+                                    if sync_alarm_active and consecutive_good_sync >= n_channels * 15:
+                                        sync_alarm_active = False
+                                        self.sync_warning.emit(False, "")
                             last_ard_fid16 = ard_pkt.frame_id_16
                             last_ard_ch = ard_pkt.channel_id
-                            if mismatch:
-                                self.sync_mismatch_count += 1
-                                consecutive_good_sync = 0
-                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
-                                    sync_alarm_active = True
-                                    last_sync_warn_t = now_t
-                                    self.sync_warning.emit(True, reason)
-                            else:
-                                consecutive_good_sync += 1
-                                if sync_alarm_active and consecutive_good_sync >= n_channels * 15:
-                                    sync_alarm_active = False
-                                    self.sync_warning.emit(False, "")
                         else:
-                            ch_id = frame_id % n_channels
-                            ir, hr, spo2 = 0.0, 0.0, 0.0
-                            if use_hw_trigger and arduino is not None and frame_id > n_channels and not ard_err_reported:
-                                self.sync_mismatch_count += 1
-                                consecutive_good_sync = 0
-                                if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
-                                    sync_alarm_active = True
-                                    last_sync_warn_t = now_t
-                                    self.sync_warning.emit(True, "ไม่ได้รับแพ็กเก็ตซิงก์จาก Arduino — ช่องเลเซอร์อาจคลาดเคลื่อน")
+                            # Deterministic fallback: channel stays locked to (frame_count - 1) % 4
+                            ch_id = det_ch
+                            ir, hr, spo2 = last_ir, last_hr, last_spo2
+                            if use_hw_trigger and arduino is not None:
+                                with self._lock:
+                                    self.sync_fallback_frames += 1
+                                if frame_id > n_channels and not ard_err_reported:
+                                    with self._lock:
+                                        self.sync_mismatch_count += 1
+                                    consecutive_good_sync = 0
+                                    if not sync_alarm_active or (now_t - last_sync_warn_t) >= 1.0:
+                                        sync_alarm_active = True
+                                        last_sync_warn_t = now_t
+                                        self.sync_warning.emit(
+                                            True,
+                                            "แพ็กเก็ต Arduino มาช้า/ขาด — ใช้ลำดับช่องสำรองจาก frame_count",
+                                        )
 
                         # Dark frame calibration collection
                         with self._lock:
@@ -528,8 +618,8 @@ class ThorlabsArduinoSource(FrameSource):
                                 self.status_changed.emit("Dark Frame FPN calibration complete.")
 
                         pkt = FramePacket(
-                            frame_id=frame_id,
-                            timestamp=now_t - t0,
+                            frame_id=hw_fc if use_hw_trigger else frame_id,
+                            timestamp=pkt_ts,
                             channel_id=ch_id,
                             wavelength_nm=self._wl_map.get(ch_id, 0),
                             image=img8,

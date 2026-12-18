@@ -108,6 +108,9 @@ class ArduinoSyncClient:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._packets: deque[ArduinoPacket] = deque(maxlen=4096)
+        self._packets_by_id: dict[int, ArduinoPacket] = {}
+        self._id_order: deque[int] = deque()
+        self._max_index_size: int = 512
         self._latest: Optional[ArduinoPacket] = None
         self._error: Optional[str] = None
         self.connected_port: Optional[str] = None
@@ -196,11 +199,24 @@ class ArduinoSyncClient:
         except Exception:
             pass
 
+    def flush_buffers(self) -> None:
+        """Clear serial input buffer and all queued/indexed packets before CMD_START."""
+        ser = self._ser
+        if ser is not None and hasattr(ser, "reset_input_buffer"):
+            try:
+                ser.reset_input_buffer()
+            except Exception:
+                pass
+        with self._lock:
+            self._packets.clear()
+            self._packets_by_id.clear()
+            self._id_order.clear()
+            self._latest = None
+
     def start_triggering(self) -> None:
         if self._ser is None:
             raise RuntimeError("Arduino is not connected.")
-        if hasattr(self._ser, "reset_input_buffer"):
-            self._ser.reset_input_buffer()
+        self.flush_buffers()
         self._ser.write(CMD_START)
         self._ser.flush()
         self._stop_event.clear()
@@ -243,6 +259,49 @@ class ArduinoSyncClient:
                 self._thread = None
         self.connected_port = None
 
+    def _index_packets_locked(self, pkts: list[ArduinoPacket]) -> None:
+        for p in pkts:
+            fid = int(p.frame_id_16) & 0xFFFF
+            if fid not in self._packets_by_id:
+                self._id_order.append(fid)
+            self._packets_by_id[fid] = p
+        while len(self._id_order) > self._max_index_size:
+            old_fid = self._id_order.popleft()
+            self._packets_by_id.pop(old_fid, None)
+
+    def push_packets_for_test(self, pkts: list[ArduinoPacket]) -> None:
+        """Inject decoded packets directly into queue & 16-bit lookup table (for unit tests)."""
+        with self._lock:
+            self._packets.extend(pkts)
+            self._index_packets_locked(pkts)
+            if pkts:
+                self._latest = pkts[-1]
+
+    def pop_packet_by_frame_id(self, frame_id_16: int) -> Optional[ArduinoPacket]:
+        """Look up and pop the exact ArduinoPacket matching a 16-bit hardware frame_count.
+
+        Handles 16-bit (65535 -> 0) wrap-around safely and evicts stale older entries
+        without consuming future packets if the requested packet has not arrived yet.
+        """
+        target = int(frame_id_16) & 0xFFFF
+        with self._lock:
+            pkt = self._packets_by_id.pop(target, None)
+            if pkt is None:
+                return None
+            # Evict older entries strictly behind target in modulo-65536 arithmetic
+            while self._id_order:
+                oldest = self._id_order[0]
+                if oldest == target:
+                    self._id_order.popleft()
+                    break
+                dist_behind = (target - oldest) & 0xFFFF
+                if 0 < dist_behind < 32768:
+                    self._id_order.popleft()
+                    self._packets_by_id.pop(oldest, None)
+                else:
+                    break
+            return pkt
+
     def pop_packet(self) -> Optional[ArduinoPacket]:
         with self._lock:
             if self._packets:
@@ -269,6 +328,7 @@ class ArduinoSyncClient:
                     if pkts:
                         with self._lock:
                             self._packets.extend(pkts)
+                            self._index_packets_locked(pkts)
                             self._latest = pkts[-1]
             except Exception as exc:
                 if self._stop_event.is_set():

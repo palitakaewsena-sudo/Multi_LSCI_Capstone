@@ -1237,7 +1237,11 @@ class LiveTab(QWidget):
         )
         # Switch viewport to low-CPU recording preview (no disarm/re-arm!)
         self.viewport.set_recording_mode(True)
-        out_dir = self.recorder.start(patient=self.patient, frame_shape=(est_h, est_w))
+        out_dir = self.recorder.start(
+            patient=self.patient,
+            frame_shape=(est_h, est_w),
+            align_to_ch0=(len(self.cfg.channels) >= 2),
+        )
         self._rec_start_wall = time.perf_counter()
         self._set_timer_style(active=True)
         self._update_start_button_state()
@@ -1249,6 +1253,8 @@ class LiveTab(QWidget):
         self.viewport.set_recording_mode(False)
         rec = self.recorder
         rec.save_dark_maps(self.engine.dark_maps)
+        if isinstance(self._source, ThorlabsArduinoSource):
+            rec.save_sync_stats(self._source.get_sync_stats())
         rec.request_stop()
 
         # Fast-path join (completes in < 10 ms on normal SSD); if slow disk still draining,
@@ -1419,13 +1425,20 @@ class LiveTab(QWidget):
         fps_val = m.live_fps if (m is not None and self._source is not None and self._source.is_running()) else 0.0
         drops = self.recorder.dropped_frames
         q_depth = self.recorder.queue_depth if self.recorder.active else 0
+        sync_suffix = ""
+        if isinstance(self._source, ThorlabsArduinoSource):
+            st = self._source.get_sync_stats()
+            sync_suffix = (
+                f"  |  CamDrop: {st['dropped_camera_frames']}" 
+                f"  |  SyncErr: {st['sync_mismatch_count']}"
+            )
         if self.recorder.active:
             txt = (
-                f"FPS: {fps_val:5.1f}  |  Drop: {drops}  |  "
+                f"FPS: {fps_val:5.1f}  |  Drop: {drops}{sync_suffix}  |  "
                 f"Q: {q_depth}/{self.recorder.effective_queue_maxsize}  |  MKV: กำลังอัดดิบ"
             )
         else:
-            txt = f"FPS: {fps_val:5.1f}  |  Drop: {drops}  |  MKV: {self._transcode_status_text}"
+            txt = f"FPS: {fps_val:5.1f}  |  Drop: {drops}{sync_suffix}  |  MKV: {self._transcode_status_text}"
         if force or txt != self._last_health_text:
             self._last_health_text = txt
             self.health_status_updated.emit(txt)

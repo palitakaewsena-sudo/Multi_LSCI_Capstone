@@ -284,6 +284,9 @@ class SessionRecorder:
         self.frame_count: int = 0
         self.written_frames: int = 0
         self.dropped_frames: int = 0
+        self._align_to_ch0: bool = False
+        self._aligned_started: bool = True
+        self.skipped_pre_ch0_frames: int = 0
         self.active: bool = False
 
     @property
@@ -375,6 +378,7 @@ class SessionRecorder:
         session_name: Optional[str] = None,
         patient: Optional[PatientInfo] = None,
         frame_shape: Optional[tuple[int, int]] = None,
+        align_to_ch0: bool = False,
     ) -> Path:
         if self.active or self.is_draining:
             self.stop()
@@ -454,6 +458,9 @@ class SessionRecorder:
         self.frame_count = 0
         self.written_frames = 0
         self.dropped_frames = 0
+        self._align_to_ch0 = bool(align_to_ch0)
+        self._aligned_started = not self._align_to_ch0
+        self.skipped_pre_ch0_frames = 0
         self.active = True
 
         self._writer_thread = threading.Thread(
@@ -465,13 +472,22 @@ class SessionRecorder:
         return self.session_dir
 
     def write_frame(self, pkt: FramePacket) -> None:
-        """Non-blocking O(1) enqueue enforcing both frame-count and RAM ceiling."""
+        """Non-blocking O(1) enqueue enforcing CH0 start alignment, frame-count, and RAM ceiling."""
         if not self.active:
             return
         nbytes = int(pkt.image.nbytes)
         with self._state_lock:
             if not self.active:
                 return
+            if not self._aligned_started:
+                if int(pkt.channel_id) == 0 or self.skipped_pre_ch0_frames >= 8:
+                    self._aligned_started = True
+                    self._manifest["aligned_start_ch0"] = int(pkt.channel_id) == 0
+                    self._manifest["skipped_pre_ch0_frames"] = int(self.skipped_pre_ch0_frames)
+                    self._manifest_dirty = True
+                else:
+                    self.skipped_pre_ch0_frames += 1
+                    return
             if self._queued_bytes > 0 and (self._queued_bytes + nbytes) > self._max_buffer_bytes:
                 self.dropped_frames += 1
                 return
@@ -575,6 +591,22 @@ class SessionRecorder:
             return
         for ch_id, dmap in dark_maps.items():
             np.save(str(self.session_dir / f"dark_frame_CH{ch_id}.npy"), dmap)
+
+    def save_sync_stats(self, sync_stats: dict) -> None:
+        """Persist hardware frame-sync statistics alongside the recorded session."""
+        if self.session_dir is None or not sync_stats:
+            return
+        payload = dict(sync_stats)
+        payload["aligned_start_ch0"] = bool(self._manifest.get("aligned_start_ch0", False))
+        payload["skipped_pre_ch0_frames"] = int(self.skipped_pre_ch0_frames)
+        payload["recorder_dropped_frames"] = int(self.dropped_frames)
+        try:
+            (self.session_dir / "sync_stats.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     def request_stop(self) -> None:
         """Non-blocking stop signal: immediately stops accepting new frames and lets writer drain."""
