@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -55,20 +56,25 @@ def split_multiplexed_video(
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {vpath}")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    raw_total = float(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    total_frames = int(raw_total) if (math.isfinite(raw_total) and raw_total > 0) else 1
     fps = float(cap.get(cv2.CAP_PROP_FPS))
-    if fps <= 1.0:
+    if not math.isfinite(fps) or fps <= 1.0:
         fps = 120.0
     per_ch_fps = max(1.0, fps / 4.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if w <= 0 or h <= 0:
+        cap.release()
+        raise RuntimeError(f"Invalid video frame dimensions ({w}x{h}): {vpath}")
 
     if roi is not None:
         rx, ry, rw, rh = roi
-        rx = max(0, min(rx, w - 8))
-        ry = max(0, min(ry, h - 8))
-        rw = max(8, min(rw, w - rx))
-        rh = max(8, min(rh, h - ry))
+        min_side = min(8, w, h)
+        rx = max(0, min(int(rx), max(0, w - min_side)))
+        ry = max(0, min(int(ry), max(0, h - min_side)))
+        rw = max(min_side, min(int(rw), w - rx))
+        rh = max(min_side, min(int(rh), h - ry))
     else:
         rx, ry, rw, rh = 0, 0, w, h
 

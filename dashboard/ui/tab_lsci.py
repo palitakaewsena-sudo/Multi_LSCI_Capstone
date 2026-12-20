@@ -336,8 +336,17 @@ class LsciTab(QWidget):
         if folder:
             self.load_dataset_folder(folder)
 
+    @staticmethod
+    def _is_thread_running(worker: Optional[QThread]) -> bool:
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
     def run_analysis(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_thread_running(self._worker):
             return
         ds = self.dataset_combo.currentData()
         if not ds:
@@ -363,7 +372,7 @@ class LsciTab(QWidget):
         self._worker.start()
 
     def _cancel_analysis(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_thread_running(self._worker):
             self.cancel_btn.setEnabled(False)
             self.summary_lbl.setText("กำลังยกเลิกการคำนวณ...")
             self._worker.cancel()
@@ -533,7 +542,7 @@ class LsciTab(QWidget):
     def _export_results(self) -> None:
         if self._batch is None:
             return
-        if self._export_worker is not None and self._export_worker.isRunning():
+        if self._is_thread_running(self._export_worker):
             self.status_message.emit("กำลังส่งออกแผนที่ LSCI อยู่ กรุณารอสักครู่...")
             return
         self._last_export_dir.mkdir(parents=True, exist_ok=True)
@@ -579,8 +588,14 @@ class LsciTab(QWidget):
         QMessageBox.warning(self, "ส่งออกข้อมูลไม่สำเร็จ", err)
 
     def shutdown(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(4000)
-        if self._export_worker is not None and self._export_worker.isRunning():
-            self._export_worker.wait(6000)
+        if self._is_thread_running(self._worker):
+            try:
+                self._worker.cancel()
+                self._worker.wait(4000)
+            except RuntimeError:
+                pass
+        if self._is_thread_running(self._export_worker):
+            try:
+                self._export_worker.wait(6000)
+            except RuntimeError:
+                pass

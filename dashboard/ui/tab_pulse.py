@@ -402,8 +402,17 @@ class PulseTab(QWidget):
             self.bp_low_spin.setValue(0.5)
             self.bp_high_spin.setValue(5.0)
 
+    @staticmethod
+    def _is_thread_running(worker: Optional[QThread]) -> bool:
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
     def run_analysis(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_thread_running(self._worker):
             return
         if self.bp_low_spin.value() >= self.bp_high_spin.value():
             QMessageBox.warning(
@@ -445,7 +454,7 @@ class PulseTab(QWidget):
         self._worker.start()
 
     def _cancel_analysis(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_thread_running(self._worker):
             self.cancel_btn.setEnabled(False)
             self.info_lbl.setText("กำลังยกเลิกการวิเคราะห์...")
             self._worker.cancel()
@@ -528,20 +537,26 @@ class PulseTab(QWidget):
         c_mask = (res.freqs_cppg >= 0.4) & (res.freqs_cppg <= 4.0)
         s_mag = res.mag_sig[s_mask]
         c_mag = res.mag_cppg[c_mask]
-        s_mag = s_mag / (np.max(s_mag) + 1e-9)
-        c_mag = c_mag / (np.max(c_mag) + 1e-9)
-        self.p_fft.plot(
-            res.freqs_sig[s_mask] * 60.0,
-            s_mag,
-            pen=pg.mkPen(sig_color, width=2),
-            name=res.modality,
-        )
-        self.p_fft.plot(
-            res.freqs_cppg[c_mask] * 60.0,
-            c_mag,
-            pen=pg.mkPen(COLORS["accent_cyan"], width=1.4, style=Qt.DashLine),
-            name="cPPG",
-        )
+        if s_mag.size > 0:
+            s_max = float(np.nanmax(s_mag))
+            if not np.isfinite(s_max) or s_max <= 0.0:
+                s_max = 1.0
+            self.p_fft.plot(
+                res.freqs_sig[s_mask] * 60.0,
+                np.nan_to_num(s_mag, nan=0.0) / (s_max + 1e-9),
+                pen=pg.mkPen(sig_color, width=2),
+                name=res.modality,
+            )
+        if c_mag.size > 0:
+            c_max = float(np.nanmax(c_mag))
+            if not np.isfinite(c_max) or c_max <= 0.0:
+                c_max = 1.0
+            self.p_fft.plot(
+                res.freqs_cppg[c_mask] * 60.0,
+                np.nan_to_num(c_mag, nan=0.0) / (c_max + 1e-9),
+                pen=pg.mkPen(COLORS["accent_cyan"], width=1.4, style=Qt.DashLine),
+                name="cPPG",
+            )
 
         # 4. Averaged Beat Morphology
         self.p_morph.clear()
@@ -587,7 +602,7 @@ class PulseTab(QWidget):
     def _export_results(self) -> None:
         if self._result is None:
             return
-        if self._export_worker is not None and self._export_worker.isRunning():
+        if self._is_thread_running(self._export_worker):
             self.status_message.emit("กำลังส่งออกรายงาน SPG/iPPG อยู่ กรุณารอสักครู่...")
             return
         self._last_export_dir.mkdir(parents=True, exist_ok=True)
@@ -629,8 +644,14 @@ class PulseTab(QWidget):
         QMessageBox.warning(self, "ส่งออกรายงานไม่สำเร็จ", err)
 
     def shutdown(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(4000)
-        if self._export_worker is not None and self._export_worker.isRunning():
-            self._export_worker.wait(6000)
+        if self._is_thread_running(self._worker):
+            try:
+                self._worker.cancel()
+                self._worker.wait(4000)
+            except RuntimeError:
+                pass
+        if self._is_thread_running(self._export_worker):
+            try:
+                self._export_worker.wait(6000)
+            except RuntimeError:
+                pass

@@ -47,17 +47,18 @@ class KpiCard(QFrame):
         )
         self._value_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
-        self._unit_lbl = QLabel(unit)
+        self._unit_lbl = QLabel(unit, self)
         self._unit_lbl.setStyleSheet(
             f"background: transparent; color: {COLORS['text_muted']}; font-size: 11px;"
         )
+        self._unit_lbl.setVisible(bool(unit))
 
         layout.addWidget(self._title_lbl)
         layout.addWidget(self._value_lbl)
-        if unit:
-            layout.addWidget(self._unit_lbl)
+        layout.addWidget(self._unit_lbl)
 
     def set_value(self, text: str, unit: str | None = None) -> None:
         self._value_lbl.setText(text)
         if unit is not None:
             self._unit_lbl.setText(unit)
+            self._unit_lbl.setVisible(bool(unit))

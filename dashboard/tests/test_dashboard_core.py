@@ -1263,6 +1263,147 @@ class TestHardwareFrameSyncTrack2(unittest.TestCase):
         self.assertAlmostEqual(m.max_intensity, 120.0, places=1)
         self.assertEqual(m.clip_pct, 0.0)
 
+    def test_bug_hunt_edge_cases_nan_deleted_qthread_empty_fft_and_kpi_unit(self):
+        """Regression tests for full-codebase bug hunt fixes."""
+        import json
+        import matplotlib.pyplot as plt
+        from PySide6.QtWidgets import QApplication
+        from dashboard.core.models import LsciBatchResult, LsciChannelResult
+        from dashboard.core.processing.lsci_mapper import export_lsci_results
+        from dashboard.core.processing.pulse_analyzer import (
+            PulseAnalysisResult,
+            export_pulse_results,
+        )
+        from dashboard.core.processing.video_splitter import split_multiplexed_video
+        from dashboard.core.sources.replay_source import ReplaySource
+        from dashboard.ui.tab_lsci import LsciTab
+        from dashboard.ui.tab_pulse import PulseTab
+        from dashboard.ui.widgets.kpi_card import KpiCard
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. Deleted C++ QThread RuntimeError guard in LsciTab and PulseTab
+        class _DeletedThread:
+            def isRunning(self):
+                raise RuntimeError("Internal C++ object already deleted.")
+
+        self.assertFalse(LsciTab._is_thread_running(_DeletedThread()))
+        self.assertFalse(PulseTab._is_thread_running(_DeletedThread()))
+
+        # 2. ReplaySource CSV NaN / invalid cell sanitization
+        self.assertEqual(ReplaySource._safe_float(float("nan"), 72.0), 72.0)
+        self.assertEqual(ReplaySource._safe_float(float("inf"), 98.0), 98.0)
+        self.assertEqual(ReplaySource._safe_float("bad", 128.0), 128.0)
+        self.assertAlmostEqual(ReplaySource._safe_float("75.5", 72.0), 75.5)
+
+        # 3. video_splitter guards against 0x0 frame dimensions cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_vid = Path(tmpdir) / "empty.mkv"
+            dummy_vid.write_bytes(b"not a real video")
+            fake_cap = mock.MagicMock()
+            fake_cap.isOpened.return_value = True
+            fake_cap.get.side_effect = lambda prop: {
+                cv2.CAP_PROP_FRAME_COUNT: float("nan"),
+                cv2.CAP_PROP_FPS: float("nan"),
+                cv2.CAP_PROP_FRAME_WIDTH: 0,
+                cv2.CAP_PROP_FRAME_HEIGHT: 0,
+            }.get(prop, 0)
+            with mock.patch("dashboard.core.processing.video_splitter.cv2.VideoCapture", return_value=fake_cap):
+                with self.assertRaises(RuntimeError):
+                    split_multiplexed_video(dummy_vid, output_dir=tmpdir)
+            fake_cap.release.assert_called()
+
+        # 4. lsci_mapper export handles all-NaN diff_map and leaks 0 matplotlib figures
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ch_res = LsciChannelResult(
+                channel_id=0,
+                wavelength_nm=786,
+                label="CH0 (786nm)",
+                frame_count=10,
+                fpn_corrected=False,
+                mean_map=np.full((16, 16), 100.0, dtype=np.float32),
+                k_map=np.full((16, 16), 0.15, dtype=np.float32),
+                bfi_map=np.full((16, 16), 44.4, dtype=np.float32),
+            )
+            batch = LsciBatchResult(
+                dataset_dir=Path(tmpdir) / "ds_nan",
+                channels={0: ch_res},
+                diff_maps={"787nm - 520nm": np.full((16, 16), np.nan, dtype=np.float32)},
+                diff_maps_k={},
+            )
+            figs_before = len(plt.get_fignums())
+            out_dir = export_lsci_results(batch, tmpdir)
+            self.assertTrue((out_dir / "Wavelength_Diff_787nm_minus_520nm.png").is_file())
+            self.assertEqual(len(plt.get_fignums()), figs_before)
+
+        # 5. pulse_analyzer export writes valid JSON (no NaN) & closes matplotlib figure
+        with tempfile.TemporaryDirectory() as tmpdir:
+            t = np.linspace(0, 1, 20)
+            res_nan = PulseAnalysisResult(
+                modality="SPG",
+                mode="Baseline",
+                video_name="short.mkv",
+                wavelength_label="CH0_786nm",
+                used_synthetic_cppg=True,
+                fs_sig=20.0,
+                fs_cppg=20.0,
+                t_sig=t,
+                t_cppg=t,
+                sig_filtered=np.zeros_like(t),
+                cppg_filtered=np.zeros_like(t),
+                ref_hr_bpm=72.0,
+                est_hr_bpm=float("nan"),
+                hr_error_bpm=float("nan"),
+                snr_db=float("inf"),
+                pearson_r=float("nan"),
+                best_bw=2,
+                best_sg=0,
+                best_score=0.0,
+                passed_candidates=0,
+                total_candidates=1,
+                sqi_heatmap=np.full((1, 1), np.nan),
+                freqs_sig=np.array([0.0, 0.1, 0.2]),  # outside 0.4..4.0 Hz!
+                mag_sig=np.array([1.0, 0.5, 0.2]),
+                freqs_cppg=np.array([0.0, 0.1, 0.2]),
+                mag_cppg=np.array([1.0, 0.5, 0.2]),
+                beat_phase=np.linspace(0, 1, 10),
+                mean_beat_sig=np.zeros(10),
+                std_beat_sig=np.zeros(10),
+                mean_beat_cppg=np.zeros(10),
+                ba_means=np.array([72.0]),
+                ba_diffs=np.array([0.0]),
+                ba_bias=0.0,
+                ba_loa_upper=0.0,
+                ba_loa_lower=0.0,
+            )
+            figs_before = len(plt.get_fignums())
+            p_out = export_pulse_results(res_nan, tmpdir)
+            parsed = json.loads((p_out / "summary.json").read_text(encoding="utf-8"))
+            self.assertIsNone(parsed["est_hr_bpm"])
+            self.assertIsNone(parsed["snr_db"])
+            self.assertEqual(len(plt.get_fignums()), figs_before)
+
+            # 6. PulseTab._on_finished handles empty FFT slice [0.4..4.0 Hz] without ValueError
+            from dashboard.config_manager import load_app_config
+            tab_p = PulseTab(load_app_config())
+            try:
+                tab_p._on_finished(res_nan)
+            finally:
+                tab_p.shutdown()
+                tab_p.deleteLater()
+
+        # 7. KpiCard initialized without unit shows unit cleanly when set_value updates it
+        card = KpiCard("Heart Rate", "--", unit="")
+        try:
+            self.assertIs(card._unit_lbl.parent(), card)
+            self.assertFalse(card._unit_lbl.isVisible())
+            card.set_value("72.0", "BPM")
+            self.assertEqual(card._unit_lbl.text(), "BPM")
+            self.assertFalse(card._unit_lbl.isHidden())
+        finally:
+            card.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

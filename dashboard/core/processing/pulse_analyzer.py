@@ -468,68 +468,75 @@ def export_pulse_results(res: PulseAnalysisResult, results_root: str | Path) -> 
     out_dir = Path(results_root) / sub / res.wavelength_label
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    def _safe_round(val: float, digits: int) -> float | None:
+        return round(float(val), digits) if np.isfinite(val) else None
+
     summary = {
         "modality": res.modality,
         "mode": res.mode,
         "video": res.video_name,
         "best_bw": res.best_bw,
         "best_sg": res.best_sg,
-        "best_score": round(res.best_score, 3),
-        "est_hr_bpm": round(res.est_hr_bpm, 2),
-        "ref_hr_bpm": round(res.ref_hr_bpm, 2),
-        "hr_error_bpm": round(res.hr_error_bpm, 2),
-        "snr_db": round(res.snr_db, 2),
-        "pearson_r": round(res.pearson_r, 4),
+        "best_score": _safe_round(res.best_score, 3),
+        "est_hr_bpm": _safe_round(res.est_hr_bpm, 2),
+        "ref_hr_bpm": _safe_round(res.ref_hr_bpm, 2),
+        "hr_error_bpm": _safe_round(res.hr_error_bpm, 2),
+        "snr_db": _safe_round(res.snr_db, 2),
+        "pearson_r": _safe_round(res.pearson_r, 4),
         "used_synthetic_cppg": res.used_synthetic_cppg,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
+    )
     np.save(str(out_dir / f"{sub}_signal.npy"), res.sig_filtered)
     np.save(str(out_dir / "cppg_signal.npy"), res.cppg_filtered)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    axes[0, 0].plot(res.t_sig, res.sig_filtered, label=f"{res.modality} ({res.est_hr_bpm:.1f} BPM)", lw=1.2)
-    axes[0, 0].plot(res.t_cppg, res.cppg_filtered, label=f"cPPG ({res.ref_hr_bpm:.1f} BPM)", lw=1.0, alpha=0.75)
-    axes[0, 0].set_title("Filtered Waveform Overlay")
-    axes[0, 0].set_xlabel("Time (s)")
-    axes[0, 0].legend()
-    axes[0, 0].grid(alpha=0.3)
+    try:
+        axes[0, 0].plot(res.t_sig, res.sig_filtered, label=f"{res.modality} ({res.est_hr_bpm:.1f} BPM)", lw=1.2)
+        axes[0, 0].plot(res.t_cppg, res.cppg_filtered, label=f"cPPG ({res.ref_hr_bpm:.1f} BPM)", lw=1.0, alpha=0.75)
+        axes[0, 0].set_title("Filtered Waveform Overlay")
+        axes[0, 0].set_xlabel("Time (s)")
+        axes[0, 0].legend()
+        axes[0, 0].grid(alpha=0.3)
 
-    f_mask = res.freqs_sig <= 5.0
-    axes[0, 1].plot(res.freqs_sig[f_mask] * 60.0, res.mag_sig[f_mask], label=res.modality)
-    fc_mask = res.freqs_cppg <= 5.0
-    axes[0, 1].plot(res.freqs_cppg[fc_mask] * 60.0, res.mag_cppg[fc_mask], label="cPPG", alpha=0.7)
-    axes[0, 1].set_title(f"FFT Spectrum (SNR: {res.snr_db:.1f} dB)")
-    axes[0, 1].set_xlabel("Heart Rate (BPM)")
-    axes[0, 1].legend()
-    axes[0, 1].grid(alpha=0.3)
+        f_mask = res.freqs_sig <= 5.0
+        axes[0, 1].plot(res.freqs_sig[f_mask] * 60.0, res.mag_sig[f_mask], label=res.modality)
+        fc_mask = res.freqs_cppg <= 5.0
+        axes[0, 1].plot(res.freqs_cppg[fc_mask] * 60.0, res.mag_cppg[fc_mask], label="cPPG", alpha=0.7)
+        axes[0, 1].set_title(f"FFT Spectrum (SNR: {res.snr_db:.1f} dB)")
+        axes[0, 1].set_xlabel("Heart Rate (BPM)")
+        axes[0, 1].legend()
+        axes[0, 1].grid(alpha=0.3)
 
-    axes[1, 0].plot(res.beat_phase, res.mean_beat_sig, label=f"Mean {res.modality}", lw=2)
-    axes[1, 0].fill_between(
-        res.beat_phase,
-        res.mean_beat_sig - res.std_beat_sig,
-        res.mean_beat_sig + res.std_beat_sig,
-        alpha=0.25,
-    )
-    axes[1, 0].plot(res.beat_phase, res.mean_beat_cppg, "--", label="Mean cPPG")
-    axes[1, 0].set_title("Averaged Beat Morphology")
-    axes[1, 0].legend()
-    axes[1, 0].grid(alpha=0.3)
+        axes[1, 0].plot(res.beat_phase, res.mean_beat_sig, label=f"Mean {res.modality}", lw=2)
+        axes[1, 0].fill_between(
+            res.beat_phase,
+            res.mean_beat_sig - res.std_beat_sig,
+            res.mean_beat_sig + res.std_beat_sig,
+            alpha=0.25,
+        )
+        axes[1, 0].plot(res.beat_phase, res.mean_beat_cppg, "--", label="Mean cPPG")
+        axes[1, 0].set_title("Averaged Beat Morphology")
+        axes[1, 0].legend()
+        axes[1, 0].grid(alpha=0.3)
 
-    axes[1, 1].scatter(res.ba_means, res.ba_diffs, alpha=0.8)
-    axes[1, 1].axhline(res.ba_bias, color="tab:green", label=f"Bias: {res.ba_bias:.2f}")
-    axes[1, 1].axhline(res.ba_loa_upper, color="tab:red", ls="--", label=f"+1.96SD: {res.ba_loa_upper:.2f}")
-    axes[1, 1].axhline(res.ba_loa_lower, color="tab:red", ls="--", label=f"-1.96SD: {res.ba_loa_lower:.2f}")
-    axes[1, 1].set_title("Bland-Altman Agreement (BPM)")
-    axes[1, 1].set_xlabel("Mean HR (BPM)")
-    axes[1, 1].set_ylabel("Difference (BPM)")
-    axes[1, 1].legend(fontsize=8)
-    axes[1, 1].grid(alpha=0.3)
+        axes[1, 1].scatter(res.ba_means, res.ba_diffs, alpha=0.8)
+        axes[1, 1].axhline(res.ba_bias, color="tab:green", label=f"Bias: {res.ba_bias:.2f}")
+        axes[1, 1].axhline(res.ba_loa_upper, color="tab:red", ls="--", label=f"+1.96SD: {res.ba_loa_upper:.2f}")
+        axes[1, 1].axhline(res.ba_loa_lower, color="tab:red", ls="--", label=f"-1.96SD: {res.ba_loa_lower:.2f}")
+        axes[1, 1].set_title("Bland-Altman Agreement (BPM)")
+        axes[1, 1].set_xlabel("Mean HR (BPM)")
+        axes[1, 1].set_ylabel("Difference (BPM)")
+        axes[1, 1].legend(fontsize=8)
+        axes[1, 1].grid(alpha=0.3)
 
-    fig.suptitle(
-        f"{res.modality} {res.mode} — {res.video_name} (BW={res.best_bw}, SG={res.best_sg}, SQI={res.best_score:.1f})",
-        fontweight="bold",
-    )
-    fig.tight_layout()
-    fig.savefig(out_dir / f"{sub}_analysis_report.png", dpi=250)
-    plt.close(fig)
+        fig.suptitle(
+            f"{res.modality} {res.mode} — {res.video_name} (BW={res.best_bw}, SG={res.best_sg}, SQI={res.best_score:.1f})",
+            fontweight="bold",
+        )
+        fig.tight_layout()
+        fig.savefig(out_dir / f"{sub}_analysis_report.png", dpi=250)
+    finally:
+        plt.close(fig)
     return out_dir

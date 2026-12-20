@@ -263,13 +263,21 @@ class ReplaySource(FrameSource):
         else:
             self.status_changed.emit("No dark_frame_CH*.npy found in current replay folder")
 
+    @staticmethod
+    def _safe_float(val: object, default: float) -> float:
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else default
+        except (TypeError, ValueError):
+            return default
+
     def _get_pulse_sample(self, global_idx: int, elapsed_s: float) -> tuple[float, float, float]:
         if self._pulse_df is not None and len(self._pulse_df) > 0:
             row_idx = global_idx % len(self._pulse_df)
             row = self._pulse_df.iloc[row_idx]
-            ir = float(row.get("IR", row.get("ir", 128.0)))
-            hr = float(row.get("HR", row.get("hr", self._synthetic_hr_bpm)))
-            spo2 = float(row.get("SpO2", row.get("spo2", 98.0)))
+            ir = self._safe_float(row.get("IR", row.get("ir", 128.0)), 128.0)
+            hr = self._safe_float(row.get("HR", row.get("hr", self._synthetic_hr_bpm)), self._synthetic_hr_bpm)
+            spo2 = self._safe_float(row.get("SpO2", row.get("spo2", 98.0)), 98.0)
             return ir, hr, spo2
         return _synthetic_cppg_sample(elapsed_s, self._synthetic_hr_bpm)
 
@@ -351,6 +359,9 @@ class ReplaySource(FrameSource):
                     global_frame_id += 1
 
                 if any_eof:
+                    if cycle_idx == 0:
+                        self.error_occurred.emit("Replay video stream returned 0 readable frames.")
+                        break
                     if loop:
                         for _, cap in caps.values():
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)

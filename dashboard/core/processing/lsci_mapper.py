@@ -230,49 +230,59 @@ def export_lsci_results(
 
         # K map
         fig, ax = plt.subplots(figsize=(6.5, 5.5))
-        im = ax.imshow(res.k_map, cmap="gray", vmin=0.0, vmax=0.35)
-        ax.axis("off")
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Speckle Contrast (K)")
-        ax.set_title(f"Temporal K Map - {tag}{fpn_suffix}", fontweight="bold")
-        fig.tight_layout()
-        fig.savefig(out_dir / f"{tag}_K_Map.png", dpi=250)
-        plt.close(fig)
+        try:
+            im = ax.imshow(res.k_map, cmap="gray", vmin=0.0, vmax=0.35)
+            ax.axis("off")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Speckle Contrast (K)")
+            ax.set_title(f"Temporal K Map - {tag}{fpn_suffix}", fontweight="bold")
+            fig.tight_layout()
+            fig.savefig(out_dir / f"{tag}_K_Map.png", dpi=250)
+        finally:
+            plt.close(fig)
 
         # BFI map (honors user-selected colormap)
         fig, ax = plt.subplots(figsize=(6.5, 5.5))
-        im = ax.imshow(res.bfi_map, cmap=bfi_cmap or "inferno", vmin=0.0, vmax=p95_bfi)
-        ax.axis("off")
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Blood Flow Index (1/K²)")
-        ax.set_title(f"BFI Map - {tag}{fpn_suffix}", fontweight="bold")
-        fig.tight_layout()
-        fig.savefig(out_dir / f"{tag}_BFI_Map.png", dpi=250)
-        plt.close(fig)
+        try:
+            im = ax.imshow(res.bfi_map, cmap=bfi_cmap or "inferno", vmin=0.0, vmax=p95_bfi)
+            ax.axis("off")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Blood Flow Index (1/K²)")
+            ax.set_title(f"BFI Map - {tag}{fpn_suffix}", fontweight="bold")
+            fig.tight_layout()
+            fig.savefig(out_dir / f"{tag}_BFI_Map.png", dpi=250)
+        finally:
+            plt.close(fig)
 
     for name, dmap in batch.diff_maps.items():
         safe = name.replace(" ", "_").replace("-", "minus")
-        lim = float(np.nanpercentile(np.abs(dmap), 98)) or 1.0
+        lim = float(np.nanpercentile(np.abs(dmap), 98))
+        if not np.isfinite(lim) or lim <= 0.0:
+            lim = 1.0
         fig, ax = plt.subplots(figsize=(6.5, 5.5))
-        im = ax.imshow(dmap, cmap="coolwarm", vmin=-lim, vmax=lim)
-        ax.axis("off")
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Normalized BFI Difference")
-        ax.set_title(f"Wavelength Differencing ({name})", fontweight="bold")
-        fig.tight_layout()
-        fig.savefig(out_dir / f"Wavelength_Diff_{safe}.png", dpi=250)
-        plt.close(fig)
+        try:
+            im = ax.imshow(dmap, cmap="coolwarm", vmin=-lim, vmax=lim)
+            ax.axis("off")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Normalized BFI Difference")
+            ax.set_title(f"Wavelength Differencing ({name})", fontweight="bold")
+            fig.tight_layout()
+            fig.savefig(out_dir / f"Wavelength_Diff_{safe}.png", dpi=250)
+        finally:
+            plt.close(fig)
 
     # Horizontal Midline Profile comparison PNG
     if profile_series:
         fig, ax = plt.subplots(figsize=(9.0, 3.6))
-        for label, prof in profile_series:
-            ax.plot(np.arange(len(prof)), prof, lw=1.4, label=label)
-        ax.set_title(f"Horizontal Midline Speckle Contrast (K) Profile — {batch.dataset_dir.name}", fontweight="bold")
-        ax.set_xlabel("Horizontal Pixel X")
-        ax.set_ylabel("Speckle Contrast (K)")
-        ax.grid(alpha=0.3)
-        ax.legend(ncol=min(4, len(profile_series)), fontsize=8.5)
-        fig.tight_layout()
-        fig.savefig(out_dir / "Horizontal_Midline_K_Profile.png", dpi=250)
-        plt.close(fig)
+        try:
+            for label, prof in profile_series:
+                ax.plot(np.arange(len(prof)), prof, lw=1.4, label=label)
+            ax.set_title(f"Horizontal Midline Speckle Contrast (K) Profile — {batch.dataset_dir.name}", fontweight="bold")
+            ax.set_xlabel("Horizontal Pixel X")
+            ax.set_ylabel("Speckle Contrast (K)")
+            ax.grid(alpha=0.3)
+            ax.legend(ncol=min(4, len(profile_series)), fontsize=8.5)
+            fig.tight_layout()
+            fig.savefig(out_dir / "Horizontal_Midline_K_Profile.png", dpi=250)
+        finally:
+            plt.close(fig)
 
     # Quantitative summary CSV for reports/tables
     with (out_dir / "lsci_summary.csv").open("w", newline="", encoding="utf-8") as f:
