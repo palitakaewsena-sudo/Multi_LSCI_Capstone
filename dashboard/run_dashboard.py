@@ -12,12 +12,16 @@ if str(ROOT) not in sys.path:
 
 from PySide6.QtWidgets import QApplication
 
+from dashboard.core.runtime_guard import install_runtime_guards
 from dashboard.core.sources.thorlabs_camera import register_thorlabs_sdk
 from dashboard.ui.main_window import MainWindow
 from dashboard.ui.theme import LAB_GRAY_STYLESHEET, configure_pyqtgraph
 
 
 def main() -> int:
+    # Install crash shield, rotating diagnostic log, and 1 ms Windows timer resolution
+    install_runtime_guards()
+
     # Register Camera_SDK + DLL folder early so Thorlabs SDK works out of the box
     register_thorlabs_sdk()
 

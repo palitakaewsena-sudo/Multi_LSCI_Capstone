@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from itertools import islice
 from typing import Optional
 
 import cv2
@@ -238,9 +239,18 @@ class RealtimeMetricsEngine:
         sub, (x0, y0) = self._crop_roi(pkt.image, roi)
         n_pix = sub.size
         if n_pix > 0:
-            mean_intensity = float(cv2.mean(sub)[0]) if sub.dtype == np.uint8 else float(np.mean(sub))
-            max_intensity = float(np.max(sub))
-            clip_pct = float(np.count_nonzero(sub >= 250)) * (100.0 / n_pix)
+            if sub.dtype == np.uint8:
+                mean_intensity = float(cv2.mean(sub)[0])
+                _, max_intensity, _, _ = cv2.minMaxLoc(sub)
+                max_intensity = float(max_intensity)
+            else:
+                mean_intensity = float(np.mean(sub))
+                max_intensity = float(np.max(sub))
+            # Skip full-array threshold allocation when no pixel can possibly be saturated
+            if max_intensity >= 250.0:
+                clip_pct = float(np.count_nonzero(sub >= 250)) * (100.0 / n_pix)
+            else:
+                clip_pct = 0.0
         else:
             mean_intensity = 0.0
             max_intensity = 0.0
@@ -335,8 +345,12 @@ class RealtimeMetricsEngine:
             ):
                 self._last_stab_ts = pkt.timestamp
                 do_stability = True
-                ippg_snap = {k: deque(list(v)[-45:]) for k, v in self.ippg_by_ch.items()}
-                cppg_snap = deque(list(self.cppg_hist)[-240:])
+                ippg_snap = {
+                    k: deque(islice(v, max(0, len(v) - 45), None))
+                    for k, v in self.ippg_by_ch.items()
+                }
+                cppg_n = len(self.cppg_hist)
+                cppg_snap = deque(islice(self.cppg_hist, max(0, cppg_n - 240), None))
                 cppg_len = len(self.cppg_t_hist)
                 if cppg_len >= 90:
                     cppg_t_span = self.cppg_t_hist[-1] - self.cppg_t_hist[0]

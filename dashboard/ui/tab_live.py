@@ -47,6 +47,7 @@ from dashboard.core.processing.recorder import (
     save_snapshot_to_path,
     transcode_raw_session,
 )
+from dashboard.core.runtime_guard import LOGGER, RecordingGcGuard, UiTickProfiler
 from dashboard.core.sources.base import FrameSource
 from dashboard.core.sources.replay_source import ReplaySource, load_dark_std_map, scan_dataset_videos
 from dashboard.core.sources.thorlabs_camera import (
@@ -201,9 +202,18 @@ class LiveTab(QWidget):
         # Dirty-state caches & rate-separated UI tick timestamps
         self._last_pill_key: Optional[tuple] = None
         self._last_health_text: str = ""
+        self._last_hr_text: str = ""
+        self._last_spo2_text: str = ""
+        self._last_tech_text: str = ""
+        self._last_timer_text: str = ""
+        self._last_rec_btn_text: str = ""
         self._last_video_tick: float = 0.0
         self._last_wave_tick: float = 0.0
         self._last_kpi_tick: float = 0.0
+        self._in_ui_tick: bool = False
+        self._last_ui_err_log_t: float = 0.0
+        self.ui_profiler = UiTickProfiler()
+        self._gc_guard = RecordingGcGuard()
 
         # Background workers (Hardware probe & .mkv transcoding)
         self._probe_worker: Optional[HardwareProbeWorker] = None
@@ -468,6 +478,8 @@ class LiveTab(QWidget):
 
         self.plot_cppg = pg.PlotWidget()
         self.plot_cppg.showGrid(x=True, y=True, alpha=0.14)
+        self.plot_cppg.setClipToView(True)
+        self.plot_cppg.setDownsampling(auto=True, mode="peak")
         self.plot_cppg.getAxis("bottom").setStyle(showValues=False)
         self.curve_cppg = self.plot_cppg.plot()
         row_cppg.addWidget(self.plot_cppg, 5)
@@ -514,6 +526,8 @@ class LiveTab(QWidget):
 
         self.plot_ippg = pg.PlotWidget()
         self.plot_ippg.setXLink(self.plot_cppg)
+        self.plot_ippg.setClipToView(True)
+        self.plot_ippg.setDownsampling(auto=True, mode="peak")
         self.plot_ippg.showGrid(x=True, y=True, alpha=0.14)
         self._ippg_curves: dict[int, pg.PlotDataItem] = {}
         for ch in self.cfg.channels:
@@ -1267,13 +1281,19 @@ class LiveTab(QWidget):
         self.recorder.fps_per_channel = max(
             1.0, self.cfg.acquisition.target_fps / max(len(self.cfg.channels), 1)
         )
-        # Switch viewport to low-CPU recording preview (no disarm/re-arm!)
+        # Switch viewport to low-CPU recording preview (no disarm/re-arm!) & pause cyclic GC spikes
         self.viewport.set_recording_mode(True)
-        out_dir = self.recorder.start(
-            patient=self.patient,
-            frame_shape=(est_h, est_w),
-            align_to_ch0=(len(self.cfg.channels) >= 2),
-        )
+        self._gc_guard.pause_for_recording()
+        try:
+            out_dir = self.recorder.start(
+                patient=self.patient,
+                frame_shape=(est_h, est_w),
+                align_to_ch0=(len(self.cfg.channels) >= 2),
+            )
+        except Exception:
+            self._gc_guard.resume_after_recording(run_collect=False)
+            self.viewport.set_recording_mode(False)
+            raise
         self._rec_start_wall = time.perf_counter()
         self._set_timer_style(active=True)
         self._update_start_button_state()
@@ -1281,6 +1301,7 @@ class LiveTab(QWidget):
 
     def _finish_recording(self, auto_completed: bool, start_transcode: bool = True) -> None:
         if not self.recorder.active and not self.recorder.is_draining:
+            self._gc_guard.resume_after_recording(run_collect=False)
             return
         self.viewport.set_recording_mode(False)
         rec = self.recorder
@@ -1312,9 +1333,11 @@ class LiveTab(QWidget):
                 pending_rec.wait_stopped(timeout_s=2.0)
 
         self._rec_start_wall = None
+        self._last_timer_text = "--:--"
         self.timer_lbl.setText("--:--")
         self._set_timer_style(active=False)
         self._update_start_button_state()
+        self._gc_guard.resume_after_recording(run_collect=True)
 
         if saved_dir is not None:
             self._last_saved_session = saved_dir
@@ -1357,7 +1380,8 @@ class LiveTab(QWidget):
         worker.failed.connect(self._on_transcode_failed)
         worker.finished.connect(lambda w=worker: self._cleanup_transcode_worker(w))
         self._transcode_workers.append(worker)
-        worker.start()
+        # Run FFV1 transcoding at low OS thread priority so live 120-240 fps capture & UI stay silky smooth
+        worker.start(QThread.LowPriority)
 
     def _cleanup_transcode_worker(self, worker: _TranscodeWorker) -> None:
         if worker in self._transcode_workers:
@@ -1399,7 +1423,7 @@ class LiveTab(QWidget):
         self.status_message.emit(
             f"แปลงไฟล์ .mkv เสร็จสมบูรณ์: {saved_dir.name} ({written_frames} เฟรม{drop_note})"
         )
-        if auto_completed:
+        if auto_completed and not self.recorder.active:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Information)
             box.setWindowTitle("บันทึกและแปลงไฟล์เสร็จสิ้น")
@@ -1476,8 +1500,21 @@ class LiveTab(QWidget):
             self.health_status_updated.emit(txt)
 
     def _on_ui_tick(self) -> None:
-        now = time.perf_counter()
+        if self._in_ui_tick:
+            return
+        self._in_ui_tick = True
+        tick_t0 = time.perf_counter()
+        try:
+            self._run_ui_tick_body(tick_t0)
+        except Exception:
+            if (tick_t0 - self._last_ui_err_log_t) >= 2.0:
+                self._last_ui_err_log_t = tick_t0
+                LOGGER.exception("Isolated UI tick exception (event loop kept alive)")
+        finally:
+            self.ui_profiler.record((time.perf_counter() - tick_t0) * 1000.0)
+            self._in_ui_tick = False
 
+    def _run_ui_tick_body(self, now: float) -> None:
         # Always drain latest metrics snapshot & enforce recording stop timer even on other tabs
         with self._mailbox_lock:
             latest_m = self._mailbox_metrics
@@ -1498,8 +1535,14 @@ class LiveTab(QWidget):
             if rem <= 0.0:
                 self._finish_recording(auto_completed=True)
             elif (now - self._last_kpi_tick) >= 0.20:
-                self.timer_lbl.setText(f"{int(rem) // 60:02d}:{int(rem) % 60:02d}")
-                self.start_rec_btn.setText(f"กำลังบันทึก ({self.recorder.frame_count})")
+                t_txt = f"{int(rem) // 60:02d}:{int(rem) % 60:02d}"
+                if t_txt != self._last_timer_text:
+                    self._last_timer_text = t_txt
+                    self.timer_lbl.setText(t_txt)
+                b_txt = f"กำลังบันทึก ({self.recorder.frame_count})"
+                if b_txt != self._last_rec_btn_text:
+                    self._last_rec_btn_text = b_txt
+                    self.start_rec_btn.setText(b_txt)
 
         # 1. Video Viewport (~18 Hz preview / ~9 Hz while recording; paused when viewing Tab 2/3)
         did_heavy_paint = False
@@ -1520,9 +1563,18 @@ class LiveTab(QWidget):
             self._emit_health_status()
             if m is not None:
                 if self._is_active_tab:
-                    self.hr_big_lbl.setText(f"{m.hr_bpm:.0f}" if m.hr_bpm > 0 else "--")
-                    self.spo2_big_lbl.setText(f"{m.spo2:.0f}" if m.spo2 > 0 else "--")
-                    self.tech_mini_lbl.setText(f"K {m.spatial_k:.2f} · {m.live_fps:.0f} fps")
+                    hr_txt = f"{m.hr_bpm:.0f}" if m.hr_bpm > 0 else "--"
+                    if hr_txt != self._last_hr_text:
+                        self._last_hr_text = hr_txt
+                        self.hr_big_lbl.setText(hr_txt)
+                    sp_txt = f"{m.spo2:.0f}" if m.spo2 > 0 else "--"
+                    if sp_txt != self._last_spo2_text:
+                        self._last_spo2_text = sp_txt
+                        self.spo2_big_lbl.setText(sp_txt)
+                    tech_txt = f"K {m.spatial_k:.2f} · {m.live_fps:.0f} fps"
+                    if tech_txt != self._last_tech_text:
+                        self._last_tech_text = tech_txt
+                        self.tech_mini_lbl.setText(tech_txt)
                     self.viewport.update_exposure_readout(m.mean_intensity, m.max_intensity, m.clip_pct)
                     self._update_stability_pill()
 
@@ -1567,6 +1619,7 @@ class LiveTab(QWidget):
     def shutdown(self) -> None:
         self._ui_timer.stop()
         self.stop_stream(closing=True)
+        self._gc_guard.resume_after_recording(run_collect=False)
         if _is_qthread_running(self._probe_worker):
             self._probe_worker.wait(3000)
         for w in list(self._transcode_workers):

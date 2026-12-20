@@ -56,7 +56,7 @@ def downsample_preview_image(img: np.ndarray, max_long_side: int = PREVIEW_MAX_L
         step = 2
     else:
         step = 1
-    return img[::step, ::step] if step > 1 else img
+    return np.ascontiguousarray(img[::step, ::step]) if step > 1 else img
 
 
 class RoiViewport(QWidget):
@@ -81,6 +81,7 @@ class RoiViewport(QWidget):
         self._quad_titles: dict[int, str] = {}
         self._quad_levels: dict[int, tuple[float, float]] = {}
         self._single_levels: dict[int, tuple[float, float]] = {}
+        self._bfi_vmax_cache: float = 1.0
         self._single_rect_key: Optional[tuple[int, int, int, int]] = None
         self._quad_rect_keys: dict[int, tuple[int, int, int, int]] = {}
         self._dirty_display: bool = False
@@ -454,9 +455,11 @@ class RoiViewport(QWidget):
 
         if self._mode == "BFI" and not self._recording_mode:
             _, bfi = compute_spatial_k_map(preview, window_size=7)
-            vmax = float(np.nanpercentile(bfi, 95))
-            vmax = vmax if np.isfinite(vmax) and vmax > 0.0 else 1.0
-            self.single_img.setImage(bfi, autoLevels=False, levels=(0.0, vmax))
+            if recalc_levels or self._bfi_vmax_cache <= 0.0:
+                sub_bfi = bfi[::2, ::2] if bfi.size > 1024 else bfi
+                vmax = float(np.percentile(sub_bfi, 95))
+                self._bfi_vmax_cache = vmax if np.isfinite(vmax) and vmax > 0.0 else 1.0
+            self.single_img.setImage(bfi, autoLevels=False, levels=(0.0, self._bfi_vmax_cache))
             rkey = (bfi.shape[0], bfi.shape[1], full_h, full_w)
             if self._single_rect_key != rkey:
                 self.single_img.setRect(0, 0, full_w, full_h)

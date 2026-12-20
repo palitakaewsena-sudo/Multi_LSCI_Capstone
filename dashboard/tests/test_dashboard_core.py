@@ -1211,6 +1211,58 @@ class TestHardwareFrameSyncTrack2(unittest.TestCase):
             )
             self.assertLess(len(res_trim.t_sig), len(res_full.t_sig) - 100)
 
+    def test_runtime_stability_guards_gc_pacing_and_ui_tick_isolation(self):
+        """Verify GC pacing guard, UI tick profiler, crash-isolated UI tick, and zero-alloc fast path."""
+        import gc
+        from dashboard.core.runtime_guard import (
+            RecordingGcGuard,
+            UiTickProfiler,
+            install_runtime_guards,
+            shutdown_runtime_guards,
+        )
+
+        # 1. Runtime guards install idempotently into a temp log dir and release handles cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                log_dir = install_runtime_guards(Path(tmpdir))
+                self.assertTrue(log_dir.is_dir())
+            finally:
+                shutdown_runtime_guards()
+
+        # 2. RecordingGcGuard pauses cyclic GC cleanly and restores it
+        was_enabled = gc.isenabled()
+        gc.enable()
+        guard = RecordingGcGuard()
+        try:
+            guard.pause_for_recording()
+            self.assertTrue(guard.is_paused)
+            self.assertFalse(gc.isenabled())
+            guard.resume_after_recording(run_collect=False)
+            self.assertFalse(guard.is_paused)
+            self.assertTrue(gc.isenabled())
+        finally:
+            if was_enabled:
+                gc.enable()
+            else:
+                gc.disable()
+
+        # 3. UiTickProfiler computes p50/p95/max and jank_count
+        prof = UiTickProfiler(maxlen=50, jank_threshold_ms=20.0)
+        for v in (1.5, 2.0, 2.5, 3.0, 25.0):
+            prof.record(v)
+        st = prof.stats()
+        self.assertEqual(int(st["ticks"]), 5)
+        self.assertEqual(int(st["jank_count"]), 1)
+        self.assertAlmostEqual(st["max_ms"], 25.0, places=2)
+
+        # 4. RealtimeMetricsEngine fast-path (non-saturated frame skips boolean mask allocation)
+        eng = RealtimeMetricsEngine()
+        img = np.full((64, 64), 120, dtype=np.uint8)
+        m = eng.process(FramePacket(frame_id=1, timestamp=0.01, channel_id=0, wavelength_nm=786, image=img), compute_spatial=False)
+        self.assertAlmostEqual(m.mean_intensity, 120.0, places=1)
+        self.assertAlmostEqual(m.max_intensity, 120.0, places=1)
+        self.assertEqual(m.clip_pct, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

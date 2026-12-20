@@ -497,7 +497,7 @@ def set_theme_mode(mode: str, app=None) -> dict[str, str]:
 
 def configure_pyqtgraph() -> None:
     pg.setConfigOptions(
-        antialias=True,
+        antialias=False,
         background=COLORS["bg_input"],
         foreground=COLORS["text_muted"],
         imageAxisOrder="row-major",
