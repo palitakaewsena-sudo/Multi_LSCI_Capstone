@@ -80,7 +80,7 @@ def register_thorlabs_sdk() -> tuple[bool, str]:
     if dll_str not in os.environ.get("PATH", ""):
         os.environ["PATH"] = dll_str + os.pathsep + os.environ.get("PATH", "")
 
-    if hasattr(os, "add_dll_directory"):
+    if hasattr(os, "add_dll_directory") and not _DLL_HANDLES:
         try:
             _DLL_HANDLES.append(os.add_dll_directory(dll_str))
         except Exception:
